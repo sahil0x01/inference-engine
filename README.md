@@ -41,7 +41,46 @@ The prompt `The capital of France is` contains 5 tokens. All runs generated 30 t
 
 The v0.1 baseline used the Transformers forward pass at commit `4fbe626`. The v0.2 measurements include both the custom forward pass and the smaller output projection. The comparison does not isolate their individual effects.
 
-## Run the engine and benchmark
+## GPU benchmark history
+
+Stage 00 uses the [shared generation loop](generation.py) on one Modal NVIDIA L4 with BF16 weights, batch size 1, greedy decoding and no KV cache. The prompt `The capital of France is` has 5 tokens. Each request generated 30 tokens. The table averages five measured runs after two warmups and reports the maximum peak PyTorch allocation.
+
+| Stage | Implementation | TTFT (ms) ↓ | TPOT (ms) ↓ | E2E (ms) ↓ | Output tokens/s ↑ | Peak GiB | Speedup |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 00 | Custom Qwen3, full sequence | 37.62 | 37.37 | 1121.33 | 26.75 | 1.119 | 1.00× |
+
+Timing runs inside the GPU container from generation start to the last token ID arriving on the host. It includes per-token synchronization and excludes startup, model loading, tokenization, text decoding and network latency. Use this baseline for matching single-request runs. Report longer prompts and aggregate batched throughput separately.
+
+<details>
+<summary>Stage 00 runs and inter-token latency</summary>
+
+| Run | TTFT (ms) | TPOT (ms) | E2E (ms) | Output tokens/s |
+|---|---:|---:|---:|---:|
+| 1 | 36.72 | 37.63 | 1128.05 | 26.59 |
+| 2 | 37.77 | 37.52 | 1125.75 | 26.65 |
+| 3 | 38.01 | 37.19 | 1116.43 | 26.87 |
+| 4 | 38.32 | 37.49 | 1125.59 | 26.65 |
+| 5 | 37.27 | 37.02 | 1110.81 | 27.01 |
+
+Across 145 token gaps, p50 was 37.13 ms, p90 was 37.94 ms and p99 was 40.03 ms. With this sample size, p99 is only a rough indicator.
+
+| Output tokens | 2–6 | 7–11 | 12–16 | 17–21 | 22–26 | 27–30 |
+|---|---:|---:|---:|---:|---:|---:|
+| Mean gap (ms) | 37.38 | 37.57 | 37.57 | 37.03 | 37.31 | 37.34 |
+
+</details>
+
+### Reproduce on Modal
+
+With the project environment active, install Modal and authenticate with `modal setup` if needed. Run the download once to populate the persistent volume. The benchmark uses a billable L4.
+
+```bash
+uv pip install modal
+modal run modal_runner.py --action download
+modal run modal_runner.py --action benchmark
+```
+
+## Run the CPU engine and benchmark
 
 Run from this directory. The first model load downloads the pretrained weights.
 
