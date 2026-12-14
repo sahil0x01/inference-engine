@@ -4,6 +4,7 @@ from itertools import chain
 import torch
 
 from model.paged_cache import PagedKVCache
+from model.prefix_cache import PrefixKVCache
 from model.ragged import RaggedStep
 from model.slot_cache import SlotCache
 from static_batch import Request, TokenEvent
@@ -12,7 +13,7 @@ from static_batch import Request, TokenEvent
 class ContinuousBatcher:
     def __init__(
         self, model, batch_size, pad_token_id, eos_token_id=None, *,
-        capacity, token_budget=None, ragged=False, num_pages=None, page_size=16,
+        capacity, token_budget=None, ragged=False, num_pages=None, page_size=16, prefix_cache=False,
     ):
         if batch_size < 1:
             raise ValueError("Batch size must be positive")
@@ -20,6 +21,9 @@ class ContinuousBatcher:
             raise ValueError("Token budget must cover one decode token per slot")
         self.token_budget = token_budget
         self.paged = num_pages is not None
+        if prefix_cache and not self.paged:
+            raise ValueError("Prefix caching requires a paged KV cache")
+        self.prefix_cache = prefix_cache
         self.ragged = ragged or self.paged
         self.preemptions = 0
         self.prefill_offsets = {}
@@ -27,7 +31,8 @@ class ContinuousBatcher:
         self.pad_token_id = pad_token_id
         self.eos_token_id = eos_token_id
         if self.paged:
-            self.cache = PagedKVCache(model, capacity, page_size, num_pages)
+            cache_type = PrefixKVCache if prefix_cache else PagedKVCache
+            self.cache = cache_type(model, capacity, page_size, num_pages)
             self.num_pages = num_pages
         else:
             self.cache = SlotCache(model, batch_size, capacity)
@@ -97,6 +102,11 @@ class ContinuousBatcher:
         else:
             step = RaggedStep(self.cache, slots, starts, lengths)
         logits = self.model.forward_packed(torch.tensor(ids, device=step.positions.device), step)
+        if self.prefix_cache:
+            for slot, start, end in zip(slots, starts, step.kv_lengths):
+                request = self.active[slot]
+                tokens = request.prompt + tuple(request.output)
+                self.cache.publish(slot, tokens, start, end)
         ends = [None] * len(decoding) + step.kv_lengths[len(decoding):]
         return self._emit(slots, ends, logits)
 
@@ -149,15 +159,22 @@ class ContinuousBatcher:
     def _admit(self):
         while self.waiting and self.free_slots:
             request = self.waiting[0]
+            matches = []
             if self.paged:
-                length = len(request.prompt) + len(request.output)
+                tokens = request.prompt + tuple(request.output)
+                length = len(tokens)
                 needed = self.cache.pages_for(length)
+                if self.prefix_cache:
+                    matches = self.cache.match(tokens)
+                    needed -= sum(page not in self.cache.free for page in matches)
                 if needed + len(self.active) > len(self.cache.free):
                     break
+                if self.prefix_cache:
+                    self.cache.attach(self.free_slots[0], matches)
                 self.cache.reserve(self.free_slots[0], length)
             slot = self.free_slots.popleft()
             self.active[slot] = self.waiting.popleft()
-            self.prefill_offsets[slot] = 0
+            self.prefill_offsets[slot] = len(matches) * self.cache.page_size if matches else 0
 
     @torch.inference_mode()
     def step(self):

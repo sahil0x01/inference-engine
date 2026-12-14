@@ -391,3 +391,78 @@ def check_gpu_paged(model):
     print(f"Paged FlashAttention boundary: min logit cosine={similarity:.6f}, greedy match={matches}")
     if not similarity >= 0.999 or not matches:
         raise RuntimeError("Paged FlashAttention disagrees with contiguous reference")
+
+
+def benchmark_prefix(model):
+    from statistics import median
+
+    from continuous_batch import ContinuousBatcher
+
+    prefix = create_input_ids(768, device="cpu").flatten().tolist()
+    suffixes = create_input_ids(16 * 48 + 1, device="cpu").flatten().tolist()
+    prompts = [prefix + suffixes[i:i + 48] for i in range(0, 16 * 48, 48)]
+    output_count = 24
+
+    def make(enabled):
+        return ContinuousBatcher(
+            model, 8, 0, capacity=1024, token_budget=512,
+            num_pages=512, page_size=16, prefix_cache=enabled,
+        )
+
+    def prime(scheduler):
+        scheduler.submit(prefix + [suffixes[-1]], 1)
+        list(scheduler.stream())
+
+    reference = make(False)
+    expected = reference.submit(prompts[0], 4)
+    list(reference.stream())
+    cached = make(True)
+    prime(cached)
+    before = cached.cache.hit_tokens
+    actual = cached.submit(prompts[0], 4)
+    list(cached.stream())
+    if cached.cache.hit_tokens - before != len(prefix) or actual.output != expected.output:
+        raise RuntimeError("GPU prefix reuse failed the token parity check")
+    print(f"GPU prefix check: {len(prefix)} cached tokens, 4 greedy IDs matched", flush=True)
+    del reference, cached
+
+    def run(mode):
+        scheduler = make(mode != "off")
+        if mode == "warm":
+            prime(scheduler)
+        hits_before = getattr(scheduler.cache, "hit_tokens", 0)
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        start = perf_counter()
+        requests = [scheduler.submit(prompt, output_count) for prompt in prompts]
+        first = {}
+        while scheduler.waiting or scheduler.active:
+            events = scheduler.step()
+            timestamp = perf_counter() - start
+            for event in events:
+                first.setdefault(event.request_id, timestamp)
+        torch.cuda.synchronize()
+        elapsed = perf_counter() - start
+        if any(len(request.output) != output_count for request in requests):
+            raise RuntimeError("Unexpected output count")
+        hits = getattr(scheduler.cache, "hit_tokens", 0) - hits_before
+        return {
+            "tps": len(requests) * output_count / elapsed,
+            "ttft_ms": median(first.values()) * 1000,
+            "hit_tokens": hits,
+            "hit_pct": hits * 100 / sum(map(len, prompts)),
+            "peak_gib": torch.cuda.max_memory_allocated() / 1024**3,
+        }
+
+    results = {mode: [] for mode in ("off", "cold", "warm")}
+    for trial in range(4):
+        modes = tuple(results)
+        for mode in modes if trial % 2 == 0 else reversed(modes):
+            row = run(mode)
+            print(mode, trial, {key: round(value, 3) for key, value in row.items()}, flush=True)
+            if trial:
+                results[mode].append(row)
+    return {
+        mode: {key: mean(row[key] for row in rows) for key in rows[0]}
+        for mode, rows in results.items()
+    }

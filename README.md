@@ -27,6 +27,7 @@ modal run modal_runner.py --action chunked
 modal run modal_runner.py --action ragged
 modal run modal_runner.py --action paged
 modal run modal_runner.py --action compare-stage06
+modal run modal_runner.py --action prefix
 ```
 
 ## Benchmarks
@@ -125,3 +126,13 @@ Our engine and [the author's pinned Stage 06](https://github.com/GuyOnWifi/vllm-
 | 16 | 330.34 | 339.85 | 212 | 4.698 | 4.768 |
 | 32 | 471.74 | 486.26 | 146 | 4.699 | 4.768 |
 | 48 | 593.61 | 623.04 | 114 | 4.703 | 4.768 |
+
+### Stage 07 · Prefix caching on L4 BF16
+
+16 queued requests, eight slots, 768 shared prompt tokens plus 48 unique tokens, and 24 output tokens per request. Same KV pool and 512-token step budget in every mode. Mean of three trials. Warm priming is outside the timer.
+
+| Prefix cache | Prompt token hits | Total tok/s | TTFT p50 (ms) | Peak GiB |
+|---|---:|---:|---:|---:|
+| Off | 0.00% | 139.06 | 915.50 | 2.073 |
+| Cold | 47.06% | 145.92 | 874.35 | 2.073 |
+| Warm | 94.12% | 184.46 | 562.26 | 2.071 |

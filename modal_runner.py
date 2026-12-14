@@ -270,6 +270,18 @@ def run_stage06_comparison():
     return compare_stage06(MODEL_DIR)
 
 
+@app.function(image=paged_image, gpu="L4", volumes={"/models": volume}, timeout=1200)
+def run_prefix():
+    import torch
+
+    from gpu_benchmark import benchmark_prefix
+    from model.qwen import Qwen3
+
+    model = Qwen3.load(MODEL_DIR, device="cuda", dtype=torch.bfloat16)
+    print(f"GPU: {torch.cuda.get_device_name(0)}, precision: {torch.bfloat16}")
+    return benchmark_prefix(model)
+
+
 @app.local_entrypoint()
 def main(action: str = "check"):
     if action == "check":
@@ -300,6 +312,10 @@ def main(action: str = "check"):
         for implementation, results in run_stage06_comparison.remote().items():
             for cap, row in results.items():
                 print(implementation, cap, {key: round(value, 3) for key, value in row.items()})
+
+    elif action == "prefix":
+        for mode, row in run_prefix.remote().items():
+            print(mode, {key: round(value, 3) for key, value in row.items()})
 
     elif action == "paged":
         for mode, row in run_paged.remote().items():
