@@ -9,6 +9,7 @@ uv venv --python 3.11
 source .venv/bin/activate
 uv pip install torch==2.15.0 transformers==4.57.6 pytest modal
 python engine.py
+python engine.py --static
 python -m pytest -q
 python benchmark.py
 ```
@@ -19,11 +20,12 @@ For Modal, authenticate once with `modal setup`. The GPU runs are billable.
 modal run modal_runner.py --action download
 modal run modal_runner.py --action benchmark
 modal run modal_runner.py --action context
+modal run modal_runner.py --action static
 ```
 
 ## Benchmarks
 
-Batch size 1, greedy decoding, no KV cache. Five runs after two warmups. Latencies in ms.
+Greedy decoding, no KV cache. Batch size 1 unless specified. Five runs after two warmups. Latencies in ms.
 
 | 5 input → 30 output | Device | TTFT | TPOT | E2E | Tokens/s |
 |---|---|---:|---:|---:|---:|
@@ -41,3 +43,16 @@ Synthetic prompts, seed 42, fixed output length. Peak memory is PyTorch allocati
 | 128 | 128 | 39.95 | 38.37 | 4912.96 | 26.07 | 46.50 | 1.123 |
 | 512 | 128 | 39.15 | 38.64 | 4946.37 | 25.88 | 48.75 | 1.132 |
 | 1024 | 128 | 39.84 | 41.56 | 5317.73 | 24.07 | 43.71 | 1.142 |
+
+### Stage 01 · Static batching on L4 BF16
+
+5 synthetic input tokens → 30 outputs per request, seed 42. Speedup uses batch 1 from this sweep. Timing includes batch construction and excludes queue wait.
+
+| Batch | TTFT | E2E | Total tok/s | Tok/s per request | Speedup | Peak GiB |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 41.52 | 1230.21 | 24.39 | 24.39 | 1.00× | 1.119 |
+| 2 | 38.08 | 1127.29 | 53.22 | 26.61 | 2.18× | 1.119 |
+| 4 | 40.47 | 1223.20 | 98.10 | 24.53 | 4.02× | 1.121 |
+| 8 | 40.21 | 1199.17 | 200.14 | 25.02 | 8.21× | 1.123 |
+| 16 | 43.72 | 1375.01 | 349.09 | 21.82 | 14.32× | 1.129 |
+| 32 | 39.14 | 1181.71 | 812.38 | 25.39 | 33.31× | 1.139 |

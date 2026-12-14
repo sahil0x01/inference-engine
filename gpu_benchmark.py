@@ -163,3 +163,42 @@ def benchmark_workload(
         print(f"Tokens {start_idx + 2}-{end_idx + 1}: " f"{mean(latencies):.2f} ms")
 
     return summary
+
+
+def benchmark_static(model):
+    from static_batch import StaticBatcher
+
+    prompts = create_input_ids(32 * 5, device="cpu").view(32, 5).tolist()
+    rows = []
+    for size in (1, 2, 4, 8, 16, 32):
+        elapsed, first, peaks = [], [], []
+        for trial in range(7):
+            batcher = StaticBatcher(model, size, pad_token_id=0)
+            requests = [batcher.submit(prompt, 30) for prompt in prompts[:size]]
+            torch.cuda.synchronize()
+            torch.cuda.reset_peak_memory_stats()
+            start = perf_counter()
+            initial = batcher.step()
+            first_time = perf_counter() - start
+            count = len(initial) + sum(1 for event in batcher.stream())
+            torch.cuda.synchronize()
+            duration = perf_counter() - start
+            if count != size * 30 or any(len(r.output) != 30 for r in requests):
+                raise RuntimeError("Unexpected output count")
+            if trial >= 2:
+                first.append(first_time)
+                elapsed.append(duration)
+                peaks.append(torch.cuda.max_memory_allocated() / 1024**3)
+        tps = size * 30 / mean(elapsed)
+        row = {
+            "size": size,
+            "ttft_ms": mean(first) * 1000,
+            "e2e_ms": mean(elapsed) * 1000,
+            "tokens_per_second": tps,
+            "per_request": tps / size,
+            "speedup": tps / rows[0]["tokens_per_second"] if rows else 1.0,
+            "peak_gib": max(peaks),
+        }
+        print({k: round(v, 4) for k, v in row.items()})
+        rows.append(row)
+    return rows

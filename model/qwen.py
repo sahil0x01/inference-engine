@@ -39,12 +39,15 @@ class Qwen3(nn.Module):
             model.lm_head.weight = model.embed_tokens.weight
         return model.to(device=device, dtype=dtype).eval()
 
-    def forward(self, input_ids, *, last_only=False):
+    def forward(self, input_ids, *, last_only=False, last_indices=None):
         x = self.embed_tokens(input_ids)
         positions = torch.arange(input_ids.size(1), device=x.device).unsqueeze(0)
         cos, sin = rotary_factors(positions, self.config, x.dtype)
         for layer in self.layers:
             x = layer(x, cos, sin)
-        if last_only:
+        if last_indices is not None:
+            rows = torch.arange(x.size(0), device=x.device)
+            x = x[rows, last_indices].unsqueeze(1)
+        elif last_only:
             x = x[:, -1:, :]
         return self.lm_head(self.norm(x))

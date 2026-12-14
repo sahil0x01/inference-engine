@@ -11,7 +11,7 @@ image = (
         "safetensors",
         "numpy",
     )
-    .add_local_python_source("model", "generation", "gpu_benchmark")
+    .add_local_python_source("model", "generation", "gpu_benchmark", "static_batch")
 )
 
 volume = modal.Volume.from_name(
@@ -197,6 +197,18 @@ def benchmark_context():
     ]
 
 
+@app.function(image=image, gpu="L4", volumes={"/models": volume}, timeout=600)
+def run_static():
+    import torch
+
+    from gpu_benchmark import benchmark_static
+    from model.qwen import Qwen3
+
+    model = Qwen3.load(MODEL_DIR, device="cuda", dtype=torch.bfloat16)
+    print(f"GPU: {torch.cuda.get_device_name(0)}, precision: {torch.bfloat16}")
+    return benchmark_static(model)
+
+
 @app.local_entrypoint()
 def main(action: str = "check"):
     if action == "check":
@@ -210,6 +222,16 @@ def main(action: str = "check"):
 
     elif action == "benchmark":
         benchmark_gpu.remote()
+
+    elif action == "static":
+        rows = run_static.remote()
+        print("Batch  TTFT(ms)   E2E(ms)  Total TPS  TPS/user  Speedup  Peak GiB")
+        for row in rows:
+            print(
+                f"{row['size']:5} {row['ttft_ms']:9.2f} {row['e2e_ms']:9.2f} "
+                f"{row['tokens_per_second']:10.2f} {row['per_request']:9.2f} "
+                f"{row['speedup']:7.2f}x {row['peak_gib']:9.3f}"
+            )
 
     elif action == "context":
         results = benchmark_context.remote()

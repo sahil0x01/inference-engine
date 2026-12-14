@@ -25,7 +25,30 @@ def generate(input_ids, max_new_tokens=20, token_times=None):
     )
 
 
-if __name__ == "__main__":
+def demo_static():
+    from static_batch import StaticBatcher
+
+    scheduler = StaticBatcher(model, 2, tokenizer.pad_token_id, tokenizer.eos_token_id)
+    requests = [
+        scheduler.submit(tokenizer.encode(text), budget)
+        for text, budget in [
+            ("The capital of France is", 2),
+            ("Once upon a time", 5),
+            ("The capital of Italy is", 2),
+        ]
+    ]
+    while scheduler.active or scheduler.waiting:
+        events = scheduler.step()
+        print(" | ".join(
+            f"#{e.request_id} {tokenizer.decode([e.token_id])!r} {e.finish_reason or ''}"
+            for e in events
+        ))
+    for request in requests:
+        text = tokenizer.decode([*request.prompt, *request.output], skip_special_tokens=True)
+        print(f"#{request.request_id} {text}")
+
+
+def demo_single():
     prompt = "The capital of France is"
 
     input_ids = tokenizer(prompt, return_tensors="pt").input_ids
@@ -37,3 +60,14 @@ if __name__ == "__main__":
     print(f"Prompt: {prompt}")
     print(f"Generated: {generated_text}")
     print(f"Tokens generated: {generated_ids.shape[1]}")
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--static", action="store_true")
+    if parser.parse_args().static:
+        demo_static()
+    else:
+        demo_single()
