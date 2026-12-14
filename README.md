@@ -26,6 +26,7 @@ modal run modal_runner.py --action continuous
 modal run modal_runner.py --action chunked
 modal run modal_runner.py --action ragged
 modal run modal_runner.py --action paged
+modal run modal_runner.py --action compare-stage06
 ```
 
 ## Benchmarks
@@ -112,3 +113,15 @@ Same Stage 05 workload and 256-token budget. Three runs after one warmup. FlashI
 | 224 × 16-token pages, FlashInfer | 3584 | 63.19 | 1194.68 | 1692.25 | 52.67 | 1.576 |
 
 The paged runs had zero preemptions. Peak allocation includes the attention workspace.
+
+### Stage 06 · Matched offline sweep on one L4
+
+Our engine and [the author's pinned Stage 06](https://github.com/GuyOnWifi/vllm-ladder/tree/c6ec1e93ea984cc39d7e8feae30d9f64b78b0060) ran sequentially on the same L4. Both used BF16, a 3.5 GiB KV pool, a 512-token step budget, and 48 seeded prompts queued at time zero. Prompts averaged 513 tokens. Each generated 64 tokens with EOS disabled. Throughput is the mean of two trials. Peak allocation includes engine workspace.
+
+| Concurrency cap | Ours tok/s | Upstream tok/s | Steps each | Ours peak GiB | Upstream peak GiB |
+|---:|---:|---:|---:|---:|---:|
+| 4 | 91.10 | 95.04 | 780 | 4.698 | 4.768 |
+| 8 | 175.53 | 184.02 | 398 | 4.698 | 4.768 |
+| 16 | 330.34 | 339.85 | 212 | 4.698 | 4.768 |
+| 32 | 471.74 | 486.26 | 146 | 4.699 | 4.768 |
+| 48 | 593.61 | 623.04 | 114 | 4.703 | 4.768 |
