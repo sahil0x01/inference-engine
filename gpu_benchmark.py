@@ -239,3 +239,76 @@ def compare_cache(model):
                 pair.append(row)
             results.append(pair)
     return results
+
+
+def benchmark_continuous(model):
+    from statistics import median
+    from time import sleep
+
+    from continuous_batch import ContinuousBatcher
+    from static_batch import StaticBatcher
+
+    prompts = create_input_ids(16 * 128, device="cpu").view(16, 128).tolist()
+    lengths = (32, 128, 64, 128)
+    budgets = (4, 32, 8, 24)
+    workload = [
+        (0.12 * (i // 2), prompt[:lengths[i % 4]], budgets[i % 4])
+        for i, prompt in enumerate(prompts)
+    ]
+    capacity = max(len(prompt) + budget - 1 for _, prompt, budget in workload)
+
+    def run(mode):
+        if mode == "static":
+            scheduler = StaticBatcher(model, 4, pad_token_id=0, use_cache=True)
+        else:
+            scheduler = ContinuousBatcher(model, 4, pad_token_id=0, capacity=capacity)
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        start = perf_counter()
+        sent = 0
+        times = [[] for _ in workload]
+        count = 0
+        while sent < len(workload) or scheduler.active or scheduler.waiting:
+            now = perf_counter() - start
+            while sent < len(workload) and workload[sent][0] <= now:
+                _, prompt, budget = workload[sent]
+                scheduler.submit(prompt, budget)
+                sent += 1
+            if not scheduler.active and not scheduler.waiting:
+                sleep(max(0, workload[sent][0] - (perf_counter() - start)))
+                continue
+            events = scheduler.step()
+            emitted = perf_counter() - start
+            for event in events:
+                times[event.request_id].append(emitted)
+                count += 1
+
+        if any(len(timestamps) != budget for timestamps, (_, _, budget) in zip(times, workload)):
+            raise RuntimeError("Unexpected generated token count")
+        ttft = [(timestamps[0] - job[0]) * 1000 for timestamps, job in zip(times, workload)]
+        e2e = [(timestamps[-1] - job[0]) * 1000 for timestamps, job in zip(times, workload)]
+        gaps = [
+            (later - earlier) * 1000
+            for timestamps in times
+            for earlier, later in zip(timestamps, timestamps[1:])
+        ]
+        return {
+            "tps": count / max(t[-1] for t in times),
+            "ttft_ms": median(ttft),
+            "e2e_ms": median(e2e),
+            "itl_p99_ms": torch.quantile(torch.tensor(gaps), 0.99).item(),
+            "peak_gib": torch.cuda.max_memory_allocated() / 1024**3,
+        }
+
+    results = {"static": [], "continuous": []}
+    for trial in range(4):
+        modes = tuple(results)
+        for mode in modes if trial % 2 == 0 else reversed(modes):
+            result = run(mode)
+            print(mode, trial, result, flush=True)
+            if trial:
+                results[mode].append(result)
+    return {
+        mode: {name: mean(row[name] for row in runs) for name in runs[0]}
+        for mode, runs in results.items()
+    }

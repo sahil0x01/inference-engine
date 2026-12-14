@@ -20,6 +20,10 @@ class KVCache:
         self.next_positions = None
         self.mask = None
 
+    @property
+    def decoding(self):
+        return self.size > 0
+
     def prepare(self, ids, last_indices):
         batch, length = ids.shape
         if batch != self.keys.size(1) or length < 1 or self.size + length > self.capacity:

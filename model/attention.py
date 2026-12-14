@@ -41,7 +41,7 @@ class GroupedQueryAttention(nn.Module):
         v = self.v_proj(x).view(shape).transpose(1, 2)
         q = rotate(q, cos, sin)
         k = rotate(k, cos, sin)
-        decoding = cache is not None and cache.size > 0
+        decoding = cache is not None and cache.decoding
         mask = None
         if cache is not None:
             k, v, mask = cache.write(layer, k, v)

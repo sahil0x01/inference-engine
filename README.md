@@ -22,6 +22,7 @@ modal run modal_runner.py --action benchmark
 modal run modal_runner.py --action context
 modal run modal_runner.py --action static
 modal run modal_runner.py --action cache
+modal run modal_runner.py --action continuous
 ```
 
 ## Benchmarks
@@ -70,3 +71,12 @@ Paired static batches, seed 42. Each pair shows off → on. Cached decode uses n
 | 1 | 512 → 128 | 23.80 → 24.84 | 1.04× | 42.01 → 40.24 | 1.133 → 1.197 |
 | 8 | 512 → 128 | 42.17 → 179.64 | 4.26× | 189.90 → 43.63 | 1.248 → 1.767 |
 | 1 | 1024 → 128 | 22.24 → 23.99 | 1.08× | 44.96 → 41.67 | 1.143 → 1.263 |
+
+### Stage 03 · Continuous batching on L4 BF16
+
+Four slots, 16 staggered requests, 32–128 input tokens and 4–32 output tokens. Both use KV caching. Three measured runs after one warmup per scheduler. Latencies include queue wait for TTFT and E2E.
+
+| Scheduler | Total tok/s | TTFT p50 (ms) | E2E p50 (ms) | ITL p99 (ms) | Peak GiB |
+|---|---:|---:|---:|---:|---:|
+| Static | 42.77 | 2320.59 | 3008.48 | 50.64 | 1.197 |
+| Continuous | 68.64 | 878.90 | 1732.96 | 91.69 | 1.192 |
