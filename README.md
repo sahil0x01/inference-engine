@@ -29,6 +29,7 @@ modal run modal_runner.py --action paged
 modal run modal_runner.py --action compare-stage06
 modal run modal_runner.py --action prefix
 modal run modal_runner.py --action graphs
+modal run modal_runner.py --action overlap
 ```
 
 ## Benchmarks
@@ -150,3 +151,16 @@ Our engine and [the author's pinned Stage 06](https://github.com/GuyOnWifi/vllm-
 | Staggered | Paged eager | 93.85 | 44.71 | 46.53 | 2.066 |
 | Staggered | Bucketed eager | 95.03 | 43.65 | 45.24 | 2.097 |
 | Staggered | CUDA graph | 118.76 | 9.54 | 44.62 | 2.100 |
+
+### Stage 09 · Overlap scheduling on L4 BF16
+
+16 staggered requests, 512 warm prefix tokens, 48 output tokens per request. Both paths use CUDA graphs. Three measured trials after one warmup per rate.
+
+| Requests/s | Scheduler | Total tok/s | TTFT p50 (ms) | TPOT p50 (ms) | ITL p99 (ms) | Peak GiB |
+|---:|---|---:|---:|---:|---:|---:|
+| 1.8 | Serial | 87.69 | 46.05 | 8.06 | 8.45 | 2.099 |
+| 1.8 | Overlap | 87.88 | 46.51 | 7.66 | 7.81 | 2.143 |
+| 8 | Serial | 330.21 | 49.76 | 11.80 | 45.34 | 2.101 |
+| 8 | Overlap | 331.66 | 49.25 | 10.60 | 51.57 | 2.145 |
+
+At 8 requests/s, overlap ITL p99 was 44.47, 43.75, and 66.50 ms across the three trials.

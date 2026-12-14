@@ -4,22 +4,30 @@ import torch
 from torch.nn import functional as F
 
 
+def host_tensor(values, *, dtype=torch.long, pinned=False):
+    tensor = torch.tensor(values, dtype=dtype, device="cpu")
+    return tensor.pin_memory() if pinned else tensor
+
+
 class RaggedStep:
-    def _prepare_queries(self, cache, starts, lengths):
+    def _prepare_queries(self, cache, starts, lengths, *, asynchronous=False):
         self.cache = cache
         self.q_lengths = lengths
         self.kv_lengths = [start + length for start, length in zip(starts, lengths)]
         device = cache.keys.device
         q_offsets = list(accumulate(lengths, initial=0))
-        self.q_offsets_cpu = torch.tensor(q_offsets, dtype=torch.int32)
-        self.q_offsets = self.q_offsets_cpu.to(device)
-        self.kv_offsets = torch.tensor(
-            list(accumulate(self.kv_lengths, initial=0)), device=device, dtype=torch.int32
+        self.q_offsets_cpu = host_tensor(q_offsets, dtype=torch.int32, pinned=asynchronous)
+        self.q_offsets = self.q_offsets_cpu.to(device, non_blocking=asynchronous)
+        self.kv_offsets = host_tensor(
+            list(accumulate(self.kv_lengths, initial=0)), dtype=torch.int32, pinned=asynchronous
+        ).to(device, non_blocking=asynchronous)
+        self.last_indices = host_tensor([end - 1 for end in q_offsets[1:]], pinned=asynchronous).to(
+            device, non_blocking=asynchronous
         )
-        self.last_indices = torch.tensor([end - 1 for end in q_offsets[1:]], device=device)
-        self.positions = torch.tensor([
+        self.positions = host_tensor([
             position for start, end in zip(starts, self.kv_lengths) for position in range(start, end)
-        ], device=device)[None, :]
+        ], pinned=asynchronous).to(device, non_blocking=asynchronous)[None, :]
+
     def __init__(self, cache, slots, starts, lengths):
         self._prepare_queries(cache, starts, lengths)
         device = cache.keys.device

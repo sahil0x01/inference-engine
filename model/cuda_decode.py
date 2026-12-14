@@ -4,6 +4,7 @@ from itertools import accumulate
 import torch
 
 from .paged_cache import PagedStep
+from .ragged import host_tensor
 
 
 def pad_decode(cache, scratch_pages, bucket, slots, starts):
@@ -52,13 +53,18 @@ class DecodeStep(PagedStep):
 
     def update(self, padded, ids):
         positions, addresses, pointers, page_ids, last_lengths = padded
-        self.ids.copy_(torch.tensor(ids + [0] * (self.ids.numel() - len(ids))))
-        self.positions[0].copy_(torch.tensor(positions))
-        self.write_indices.copy_(torch.tensor(addresses))
+        asynchronous = isinstance(ids, torch.Tensor)
+        if asynchronous:
+            self.ids[:ids.numel()].copy_(ids, non_blocking=True)
+            self.ids[ids.numel():].zero_()
+        else:
+            self.ids.copy_(torch.tensor(ids + [0] * (self.ids.numel() - len(ids))))
+        self.positions[0].copy_(host_tensor(positions, pinned=asynchronous), non_blocking=asynchronous)
+        self.write_indices.copy_(host_tensor(addresses, pinned=asynchronous), non_blocking=asynchronous)
         self.wrapper.plan(
-            torch.tensor(pointers, dtype=torch.int32),
-            torch.tensor(page_ids, dtype=torch.int32),
-            torch.tensor(last_lengths, dtype=torch.int32),
+            host_tensor(pointers, dtype=torch.int32, pinned=asynchronous),
+            host_tensor(page_ids, dtype=torch.int32, pinned=asynchronous),
+            host_tensor(last_lengths, dtype=torch.int32, pinned=asynchronous),
             self.cache.query_heads, self.cache.keys.size(-2), self.cache.keys.size(-1),
             self.cache.page_size, q_data_type=self.cache.keys.dtype, disable_split_kv=True,
         )
@@ -66,13 +72,13 @@ class DecodeStep(PagedStep):
 
 class CudaDecode:
     @torch.inference_mode()
-    def __init__(self, model, cache, buckets, *, replay):
+    def __init__(self, model, cache, buckets, *, replay, scratch_pages=None):
         self.model = model
         self.cache = cache
         self.buckets = tuple(sorted(set(buckets)))
         self.steps = {}
         self.graphs = {}
-        self.scratch_pages = [
+        self.scratch_pages = scratch_pages if scratch_pages is not None else [
             cache.tables[slot][0] for slot in self.reserve_scratch(cache, self.buckets[-1])
         ]
         device = cache.keys.device

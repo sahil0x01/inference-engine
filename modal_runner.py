@@ -22,7 +22,9 @@ paged_image = (
         "safetensors", "numpy", "flashinfer-python==0.7.7", "ninja",
     )
     .env({"FLASHINFER_CUDA_ARCH_LIST": "8.9", "MAX_JOBS": "4"})
-    .add_local_python_source("model", "generation", "gpu_benchmark", "static_batch", "continuous_batch")
+    .add_local_python_source(
+        "model", "generation", "gpu_benchmark", "static_batch", "continuous_batch", "overlap_batch"
+    )
 )
 
 volume = modal.Volume.from_name(
@@ -294,6 +296,18 @@ def run_cuda_graphs():
     return benchmark_cuda_graphs(model)
 
 
+@app.function(image=paged_image, gpu="L4", volumes={"/models": volume}, timeout=1200)
+def run_overlap():
+    import torch
+
+    from gpu_benchmark import benchmark_overlap
+    from model.qwen import Qwen3
+
+    model = Qwen3.load(MODEL_DIR, device="cuda", dtype=torch.bfloat16)
+    print(f"GPU: {torch.cuda.get_device_name(0)}, precision: {torch.bfloat16}")
+    return benchmark_overlap(model)
+
+
 @app.local_entrypoint()
 def main(action: str = "check"):
     if action == "check":
@@ -324,6 +338,10 @@ def main(action: str = "check"):
         for implementation, results in run_stage06_comparison.remote().items():
             for cap, row in results.items():
                 print(implementation, cap, {key: round(value, 3) for key, value in row.items()})
+
+    elif action == "overlap":
+        for mode, rows in run_overlap.remote().items():
+            print(mode, rows)
 
     elif action == "graphs":
         for mode, rows in run_cuda_graphs.remote().items():

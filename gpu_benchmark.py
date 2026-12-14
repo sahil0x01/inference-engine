@@ -568,3 +568,103 @@ def benchmark_cuda_graphs(model):
         results[mode]["setup_ms"] = setup_ms
         del scheduler
     return results
+
+
+def benchmark_overlap(model):
+    from random import Random
+    from statistics import median
+    from time import sleep
+
+    from overlap_batch import OverlapBatcher
+
+    def make(overlap, *, eos=None, slots=8, token_budget=256):
+        scheduler = OverlapBatcher(
+            model, slots, 0, eos, capacity=1024, token_budget=token_budget,
+            num_pages=512, page_size=16, prefix_cache=True, overlap=overlap,
+        )
+        scheduler.enable_cuda_decode((1, 2, 4, 8) if slots == 8 else (1, 2))
+        return scheduler
+
+    outputs = []
+    for overlap in (False, True):
+        scheduler = make(overlap, eos=12095, slots=2, token_budget=8)
+        requests = [
+            scheduler.submit([785, 6722, 315, 9625, 374], 5),
+            scheduler.submit([785, 6722, 315, 11506, 374], 6),
+            scheduler.submit([576, 5356, 596, 2457], 4),
+        ]
+        events = list(scheduler.stream())
+        outputs.append([r.output for r in requests])
+        if len(events) != sum(len(r.output) for r in requests):
+            raise RuntimeError("Unexpected emitted tokens")
+        if overlap and not (scheduler.overlapped_steps and scheduler.discarded_tokens):
+            raise RuntimeError("GPU parity case did not exercise overlap and EOS discard")
+    if outputs[0] != outputs[1] or outputs[0][0] != [12095]:
+        raise RuntimeError(f"Overlap output mismatch: {outputs}")
+    print("GPU overlap check: identical tokens, speculative EOS output discarded", flush=True)
+    del scheduler
+
+    rng = Random(42)
+    prefix = [rng.randrange(150000) for _ in range(512)]
+    prompts = [prefix + [rng.randrange(150000) for _ in range(n)]
+               for n in (32, 128, 64, 96) * 4]
+    output_count = 48
+    extra = rng.randrange(150000)
+
+    def run(scheduler, rate):
+        offsets = [index / rate for index in range(len(prompts))]
+        first_id = scheduler.next_id
+        times = [[] for _ in prompts]
+        submitted = 0
+        overlap_before = scheduler.overlapped_steps
+        mixed_before = scheduler.mixed_steps
+        launch_before = scheduler.launch_index
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        start = perf_counter()
+        while submitted < len(prompts) or scheduler.waiting or scheduler.active:
+            now = perf_counter() - start
+            while submitted < len(prompts) and offsets[submitted] <= now:
+                scheduler.submit(prompts[submitted], output_count)
+                submitted += 1
+            if not scheduler.waiting and not scheduler.active:
+                sleep(max(0, offsets[submitted] - (perf_counter() - start)))
+                continue
+            events = scheduler.step()
+            timestamp = perf_counter() - start
+            for event in events:
+                times[event.request_id - first_id].append(timestamp)
+        launches = scheduler.launch_index - launch_before
+        if any(len(row) != output_count for row in times):
+            raise RuntimeError("Unexpected generated length")
+        gaps = [(b - a) * 1000 for row in times for a, b in zip(row, row[1:])]
+        return {
+            "tps": len(prompts) * output_count / max(row[-1] for row in times),
+            "ttft_ms": median(row[0] - arrival for row, arrival in zip(times, offsets)) * 1000,
+            "tpot_ms": median((row[-1] - row[0]) / (len(row) - 1) for row in times) * 1000,
+            "itl_p99_ms": torch.quantile(torch.tensor(gaps), 0.99).item(),
+            "overlap_pct": (scheduler.overlapped_steps - overlap_before) / launches * 100,
+            "mixed_pct": (scheduler.mixed_steps - mixed_before) / launches * 100,
+            "peak_gib": torch.cuda.max_memory_allocated() / 1024**3,
+        }
+
+    results = {}
+    for overlap in (False, True):
+        mode = "overlap" if overlap else "serial"
+        scheduler = make(overlap)
+        scheduler.submit(prefix + [extra], 1)
+        list(scheduler.stream())
+        results[mode] = {}
+        for rate in (1.8, 8):
+            run(scheduler, rate)
+            trials = []
+            for trial in range(3):
+                row = run(scheduler, rate)
+                print(mode, rate, trial + 1, {key: round(value, 3) for key, value in row.items()}, flush=True)
+                trials.append(row)
+            results[mode][str(rate)] = {
+                key: (max if key == "peak_gib" else mean)(row[key] for row in trials)
+                for key in trials[0]
+            }
+        del scheduler
+    return results
