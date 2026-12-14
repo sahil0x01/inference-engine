@@ -3,22 +3,34 @@ from itertools import chain
 
 import torch
 
+from model.paged_cache import PagedKVCache
 from model.ragged import RaggedStep
 from model.slot_cache import SlotCache
 from static_batch import Request, TokenEvent
 
 
 class ContinuousBatcher:
-    def __init__(self, model, batch_size, pad_token_id, eos_token_id=None, *, capacity, token_budget=None, ragged=False):
+    def __init__(
+        self, model, batch_size, pad_token_id, eos_token_id=None, *,
+        capacity, token_budget=None, ragged=False, num_pages=None, page_size=16,
+    ):
+        if batch_size < 1:
+            raise ValueError("Batch size must be positive")
         if token_budget is not None and token_budget < batch_size:
             raise ValueError("Token budget must cover one decode token per slot")
         self.token_budget = token_budget
-        self.ragged = ragged
+        self.paged = num_pages is not None
+        self.ragged = ragged or self.paged
+        self.preemptions = 0
         self.prefill_offsets = {}
         self.model = model
         self.pad_token_id = pad_token_id
         self.eos_token_id = eos_token_id
-        self.cache = SlotCache(model, batch_size, capacity)
+        if self.paged:
+            self.cache = PagedKVCache(model, capacity, page_size, num_pages)
+            self.num_pages = num_pages
+        else:
+            self.cache = SlotCache(model, batch_size, capacity)
         self.free_slots = deque(range(batch_size))
         self.waiting = deque()
         self.active = {}
@@ -28,8 +40,11 @@ class ContinuousBatcher:
         tokens = tuple(prompt)
         if not tokens or max_new_tokens < 0:
             raise ValueError("Expected a nonempty prompt and a nonnegative token budget")
-        if max_new_tokens and len(tokens) + max_new_tokens - 1 > self.cache.capacity:
+        max_length = len(tokens) + max_new_tokens - 1
+        if max_new_tokens and max_length > self.cache.capacity:
             raise ValueError("Request exceeds slot capacity")
+        if max_new_tokens and self.paged and self.cache.pages_for(max_length) > self.num_pages:
+            raise ValueError("Request cannot fit in the page pool")
         request = Request(self.next_id, tokens, max_new_tokens)
         self.next_id += 1
         if max_new_tokens == 0:
@@ -73,11 +88,14 @@ class ContinuousBatcher:
         starts.extend(self.prefill_offsets[slot] for slot in prefilling)
         lengths = [1] * len(decoding) + counts
         chunks = [
-            self.active[slot].prompt[start:start + count]
+            (self.active[slot].prompt + tuple(self.active[slot].output))[start:start + count]
             for slot, start, count in zip(prefilling, starts[len(decoding):], counts)
         ]
         ids = list(chain((r.output[-1] for r in decode_requests), chain.from_iterable(chunks)))
-        step = RaggedStep(self.cache, slots, starts, lengths)
+        if self.paged:
+            step = self.cache.step(slots, starts, lengths)
+        else:
+            step = RaggedStep(self.cache, slots, starts, lengths)
         logits = self.model.forward_packed(torch.tensor(ids, device=step.positions.device), step)
         ends = [None] * len(decoding) + step.kv_lengths[len(decoding):]
         return self._emit(slots, ends, logits)
@@ -88,7 +106,7 @@ class ContinuousBatcher:
         for slot, end, token in zip(slots, ends, tokens):
             request = self.active[slot]
             if end is not None:
-                if end < len(request.prompt):
+                if end < len(request.prompt) + len(request.output):
                     self.prefill_offsets[slot] = end
                     continue
                 del self.prefill_offsets[slot]
@@ -98,25 +116,63 @@ class ContinuousBatcher:
             elif len(request.output) == request.max_new_tokens:
                 request.finish_reason = "length"
             if request.finish_reason is not None:
-                del self.active[slot]
-                self.free_slots.append(slot)
+                self._release(slot)
             events.append(TokenEvent(request.request_id, token, request.finish_reason))
         return events
 
-    @torch.inference_mode()
-    def step(self):
-        decoding = [slot for slot in self.active if slot not in self.prefill_offsets]
+    def _release(self, slot):
+        request = self.active.pop(slot)
+        if self.paged:
+            self.cache.release(slot)
+        self.free_slots.append(slot)
+        return request
+
+    def _reserve_decode_pages(self):
+        preempted = []
+        while True:
+            lengths = {
+                slot: len(r.prompt) + len(r.output)
+                for slot, r in self.active.items() if slot not in self.prefill_offsets
+            }
+            needed = sum(self.cache.missing_pages(slot, length) for slot, length in lengths.items())
+            if needed <= len(self.cache.free):
+                for slot, length in lengths.items():
+                    self.cache.reserve(slot, length)
+                break
+            slot = next(reversed(self.active))
+            self.prefill_offsets.pop(slot, None)
+            preempted.append(self._release(slot))
+        self.waiting.extendleft(preempted)
+        self.preemptions += len(preempted)
+        return bool(preempted)
+
+    def _admit(self):
         while self.waiting and self.free_slots:
+            request = self.waiting[0]
+            if self.paged:
+                length = len(request.prompt) + len(request.output)
+                needed = self.cache.pages_for(length)
+                if needed + len(self.active) > len(self.cache.free):
+                    break
+                self.cache.reserve(self.free_slots[0], length)
             slot = self.free_slots.popleft()
             self.active[slot] = self.waiting.popleft()
             self.prefill_offsets[slot] = 0
+
+    @torch.inference_mode()
+    def step(self):
+        preempted = self.paged and self._reserve_decode_pages()
+        if not preempted:
+            self._admit()
+        decoding = [slot for slot in self.active if slot not in self.prefill_offsets]
 
         remaining = None if self.token_budget is None else self.token_budget - len(decoding)
         prefilling, counts = [], []
         for slot, offset in self.prefill_offsets.items():
             if remaining == 0:
                 break
-            count = len(self.active[slot].prompt) - offset
+            request = self.active[slot]
+            count = len(request.prompt) + len(request.output) - offset
             if remaining is not None:
                 count = min(count, remaining)
                 remaining -= count

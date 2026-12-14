@@ -14,6 +14,17 @@ image = (
     .add_local_python_source("model", "generation", "gpu_benchmark", "static_batch", "continuous_batch")
 )
 
+paged_image = (
+    modal.Image.from_registry("nvidia/cuda:13.2.0-devel-ubuntu22.04", add_python="3.11")
+    .apt_install("build-essential")
+    .pip_install(
+        "torch==2.15.0", "transformers==4.57.6", "huggingface_hub==0.36.2",
+        "safetensors", "numpy", "flashinfer-python==0.7.7", "ninja",
+    )
+    .env({"FLASHINFER_CUDA_ARCH_LIST": "8.9", "MAX_JOBS": "4"})
+    .add_local_python_source("model", "generation", "gpu_benchmark", "static_batch", "continuous_batch")
+)
+
 volume = modal.Volume.from_name(
     "inference-model-weights",
     create_if_missing=True,
@@ -230,7 +241,21 @@ def run_continuous(token_budget=None, compare_ragged=False):
 
     model = Qwen3.load(MODEL_DIR, device="cuda", dtype=torch.bfloat16)
     print(f"GPU: {torch.cuda.get_device_name(0)}, precision: {torch.bfloat16}")
-    return benchmark_continuous(model, token_budget=token_budget, compare_ragged=compare_ragged)
+    return benchmark_continuous(
+        model, token_budget=token_budget, compare_ragged=compare_ragged
+    )
+
+
+@app.function(image=paged_image, gpu="L4", volumes={"/models": volume}, timeout=1200)
+def run_paged():
+    import torch
+
+    from gpu_benchmark import benchmark_continuous
+    from model.qwen import Qwen3
+
+    model = Qwen3.load(MODEL_DIR, device="cuda", dtype=torch.bfloat16)
+    print(f"GPU: {torch.cuda.get_device_name(0)}, precision: {torch.bfloat16}")
+    return benchmark_continuous(model, token_budget=256, compare_paged=True)
 
 
 @app.local_entrypoint()
@@ -258,6 +283,10 @@ def main(action: str = "check"):
                 f"{ratio:8.2f}x {off['tpot_ms']:7.2f}/{on['tpot_ms']:.2f} "
                 f"{off['peak_gib']:9.3f}/{on['peak_gib']:.3f}"
             )
+
+    elif action == "paged":
+        for mode, row in run_paged.remote().items():
+            print(mode, {key: round(value, 3) for key, value in row.items()})
 
     elif action in ("continuous", "chunked", "ragged"):
         budget = None if action == "continuous" else 256

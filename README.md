@@ -25,6 +25,7 @@ modal run modal_runner.py --action cache
 modal run modal_runner.py --action continuous
 modal run modal_runner.py --action chunked
 modal run modal_runner.py --action ragged
+modal run modal_runner.py --action paged
 ```
 
 ## Benchmarks
@@ -100,3 +101,14 @@ Same Stage 04 workload and 256-token budget. Three runs after one warmup. The pa
 |---|---:|---:|---:|---:|---:|
 | Dense chunked | 46.20 | 1882.86 | 2930.46 | 94.90 | 1.601 |
 | Ragged FlashAttention | 63.18 | 1088.31 | 1817.11 | 55.19 | 1.579 |
+
+### Stage 06 · Paged KV cache on L4 BF16
+
+Same Stage 05 workload and 256-token budget. Three runs after one warmup. FlashInfer may compile on first use.
+
+| KV layout | KV token capacity | Total tok/s | TTFT p50 (ms) | E2E p50 (ms) | ITL p99 (ms) | Peak GiB |
+|---|---:|---:|---:|---:|---:|---:|
+| Fixed slots, PyTorch FlashAttention | 4220 | 61.04 | 1157.85 | 1919.21 | 53.77 | 1.579 |
+| 224 × 16-token pages, FlashInfer | 3584 | 63.19 | 1194.68 | 1692.25 | 52.67 | 1.576 |
+
+The paged runs had zero preemptions. Peak allocation includes the attention workspace.

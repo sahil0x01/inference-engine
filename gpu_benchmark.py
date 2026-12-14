@@ -241,7 +241,7 @@ def compare_cache(model):
     return results
 
 
-def benchmark_continuous(model, *, token_budget=None, compare_ragged=False):
+def benchmark_continuous(model, *, token_budget=None, compare_ragged=False, compare_paged=False):
     from statistics import median
     from time import sleep
 
@@ -264,8 +264,9 @@ def benchmark_continuous(model, *, token_budget=None, compare_ragged=False):
         else:
             scheduler = ContinuousBatcher(
                 model, 4, pad_token_id=0, capacity=capacity,
-                token_budget=token_budget if mode in ("chunked", "ragged") else None,
+                token_budget=token_budget if mode in ("chunked", "ragged", "paged") else None,
                 ragged=mode == "ragged",
+                num_pages=224 if mode == "paged" else None,
             )
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
@@ -303,9 +304,13 @@ def benchmark_continuous(model, *, token_budget=None, compare_ragged=False):
             "e2e_ms": median(e2e),
             "itl_p99_ms": torch.quantile(torch.tensor(gaps), 0.99).item(),
             "peak_gib": torch.cuda.max_memory_allocated() / 1024**3,
+            "preemptions": getattr(scheduler, "preemptions", 0),
         }
 
-    if compare_ragged:
+    if compare_paged:
+        check_gpu_paged(model)
+        results = {"ragged": [], "paged": []}
+    elif compare_ragged:
         check_gpu_ragged(model)
         results = {"chunked": [], "ragged": []}
     elif token_budget is None:
@@ -361,3 +366,28 @@ def check_gpu_ragged(model):
     print(f"FlashAttention mixed tick: min logit cosine={similarity:.6f}, greedy match={matches}")
     if not similarity >= 0.999:
         raise RuntimeError("Ragged FlashAttention logits diverged")
+
+@torch.inference_mode()
+def check_gpu_paged(model):
+    from model.paged_cache import PagedKVCache
+
+    a = create_input_ids(33).flatten()
+    b = create_input_ids(16).flatten()
+    cache = PagedKVCache(model, capacity=33, page_size=16, num_pages=4)
+    cache.reserve(0, 32)
+    cache.reserve(1, 16)
+    first_ids = torch.cat((a[:32], b[:8]))
+    model.forward_packed(first_ids, cache.step([0, 1], [0, 0], [32, 8]))
+    cache.reserve(0, 33)
+    assert cache.tables[0] == [0, 1, 3]
+    actual = model.forward_packed(
+        torch.cat((a[-1:], b[8:])), cache.step([0, 1], [32, 8], [1, 8])
+    )
+    expected = torch.cat((model(a[None], last_only=True), model(b[None], last_only=True)))
+    similarity = torch.nn.functional.cosine_similarity(
+        expected.float(), actual.float(), dim=-1
+    ).min().item()
+    matches = torch.equal(actual.argmax(-1), expected.argmax(-1))
+    print(f"Paged FlashAttention boundary: min logit cosine={similarity:.6f}, greedy match={matches}")
+    if not similarity >= 0.999 or not matches:
+        raise RuntimeError("Paged FlashAttention disagrees with contiguous reference")

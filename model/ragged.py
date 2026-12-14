@@ -5,13 +5,14 @@ from torch.nn import functional as F
 
 
 class RaggedStep:
-    def __init__(self, cache, slots, starts, lengths):
+    def _prepare_queries(self, cache, starts, lengths):
         self.cache = cache
         self.q_lengths = lengths
         self.kv_lengths = [start + length for start, length in zip(starts, lengths)]
         device = cache.keys.device
         q_offsets = list(accumulate(lengths, initial=0))
-        self.q_offsets = torch.tensor(q_offsets, device=device, dtype=torch.int32)
+        self.q_offsets_cpu = torch.tensor(q_offsets, dtype=torch.int32)
+        self.q_offsets = self.q_offsets_cpu.to(device)
         self.kv_offsets = torch.tensor(
             list(accumulate(self.kv_lengths, initial=0)), device=device, dtype=torch.int32
         )
@@ -19,6 +20,9 @@ class RaggedStep:
         self.positions = torch.tensor([
             position for start, end in zip(starts, self.kv_lengths) for position in range(start, end)
         ], device=device)[None, :]
+    def __init__(self, cache, slots, starts, lengths):
+        self._prepare_queries(cache, starts, lengths)
+        device = cache.keys.device
         capacity = cache.capacity
         self.write_indices = torch.tensor([
             slot * capacity + position
@@ -53,6 +57,9 @@ class RaggedStep:
                     window_size=(-1, 0), enable_gqa=True,
                 )
 
+        return self._cpu_attention(q, k, v)
+
+    def _cpu_attention(self, q, k, v):
         outputs = []
         for query, key, value in zip(
             q.split(self.q_lengths), k.split(self.kv_lengths), v.split(self.kv_lengths)
