@@ -165,16 +165,16 @@ def benchmark_workload(
     return summary
 
 
-def benchmark_static(model):
+def benchmark_static(model, *, sizes=(1, 2, 4, 8, 16, 32), length=5, budget=30, use_cache=False):
     from static_batch import StaticBatcher
 
-    prompts = create_input_ids(32 * 5, device="cpu").view(32, 5).tolist()
+    prompts = create_input_ids(max(sizes) * length, device="cpu").view(-1, length).tolist()
     rows = []
-    for size in (1, 2, 4, 8, 16, 32):
+    for size in sizes:
         elapsed, first, peaks = [], [], []
         for trial in range(7):
-            batcher = StaticBatcher(model, size, pad_token_id=0)
-            requests = [batcher.submit(prompt, 30) for prompt in prompts[:size]]
+            batcher = StaticBatcher(model, size, pad_token_id=0, use_cache=use_cache)
+            requests = [batcher.submit(prompt, budget) for prompt in prompts[:size]]
             torch.cuda.synchronize()
             torch.cuda.reset_peak_memory_stats()
             start = perf_counter()
@@ -183,15 +183,19 @@ def benchmark_static(model):
             count = len(initial) + sum(1 for event in batcher.stream())
             torch.cuda.synchronize()
             duration = perf_counter() - start
-            if count != size * 30 or any(len(r.output) != 30 for r in requests):
+            if count != size * budget or any(len(r.output) != budget for r in requests):
                 raise RuntimeError("Unexpected output count")
             if trial >= 2:
                 first.append(first_time)
                 elapsed.append(duration)
                 peaks.append(torch.cuda.max_memory_allocated() / 1024**3)
-        tps = size * 30 / mean(elapsed)
+        tps = size * budget / mean(elapsed)
         row = {
             "size": size,
+            "input": length,
+            "output": budget,
+            "cached": use_cache,
+            "tpot_ms": (mean(elapsed) - mean(first)) * 1000 / (budget - 1),
             "ttft_ms": mean(first) * 1000,
             "e2e_ms": mean(elapsed) * 1000,
             "tokens_per_second": tps,
@@ -202,3 +206,36 @@ def benchmark_static(model):
         print({k: round(v, 4) for k, v in row.items()})
         rows.append(row)
     return rows
+
+@torch.inference_mode()
+def check_gpu_cache(model):
+    from model.kv_cache import KVCache
+
+    ids = create_input_ids(128).view(2, 64)
+    cache = KVCache(model, 2, 68)
+    for step in range(5):
+        expected = model(ids, last_only=True)
+        actual = model(ids if not step else ids[:, -1:], last_only=True, cache=cache)
+        similarity = torch.nn.functional.cosine_similarity(
+            expected.float(), actual.float(), dim=-1
+        ).min().item()
+        agreement = torch.equal(expected.argmax(-1), actual.argmax(-1))
+        print(f"Step {step}: min logit cosine={similarity:.6f}, greedy match={agreement}")
+        if not similarity >= 0.999:
+            raise RuntimeError("GPU cache logits diverged")
+        ids = torch.cat((ids, expected.argmax(-1)), dim=1)
+
+
+def compare_cache(model):
+    check_gpu_cache(model)
+    results = []
+    for length, budget, sizes in [(5, 30, (1, 8, 32)), (512, 128, (1, 8)), (1024, 128, (1,))]:
+        for size in sizes:
+            pair = []
+            for cached in (False, True):
+                row = benchmark_static(
+                    model, length=length, budget=budget, sizes=(size,), use_cache=cached
+                )[0]
+                pair.append(row)
+            results.append(pair)
+    return results

@@ -15,20 +15,23 @@ checkpoint = snapshot_download(
 model = Qwen3.load(checkpoint)
 
 
-def generate(input_ids, max_new_tokens=20, token_times=None):
+def generate(input_ids, max_new_tokens=20, token_times=None, *, use_cache=False):
     return generate_tokens(
         model=model,
         input_ids=input_ids,
         eos_token_id=tokenizer.eos_token_id,
         max_new_tokens=max_new_tokens,
         token_times=token_times,
+        use_cache=use_cache,
     )
 
 
-def demo_static():
+def demo_static(use_cache):
     from static_batch import StaticBatcher
 
-    scheduler = StaticBatcher(model, 2, tokenizer.pad_token_id, tokenizer.eos_token_id)
+    scheduler = StaticBatcher(
+        model, 2, tokenizer.pad_token_id, tokenizer.eos_token_id, use_cache=use_cache
+    )
     requests = [
         scheduler.submit(tokenizer.encode(text), budget)
         for text, budget in [
@@ -48,12 +51,12 @@ def demo_static():
         print(f"#{request.request_id} {text}")
 
 
-def demo_single():
+def demo_single(use_cache):
     prompt = "The capital of France is"
 
     input_ids = tokenizer(prompt, return_tensors="pt").input_ids
 
-    generated_ids = generate(input_ids, max_new_tokens=30)
+    generated_ids = generate(input_ids, max_new_tokens=30, use_cache=use_cache)
 
     generated_text = tokenizer.decode(generated_ids[0], skip_special_tokens=True)
 
@@ -67,7 +70,9 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--static", action="store_true")
-    if parser.parse_args().static:
-        demo_static()
+    parser.add_argument("--cache", action="store_true")
+    args = parser.parse_args()
+    if args.static:
+        demo_static(args.cache)
     else:
-        demo_single()
+        demo_single(args.cache)

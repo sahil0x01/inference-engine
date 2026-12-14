@@ -209,6 +209,18 @@ def run_static():
     return benchmark_static(model)
 
 
+@app.function(image=image, gpu="L4", volumes={"/models": volume}, timeout=1200)
+def run_cache():
+    import torch
+
+    from gpu_benchmark import compare_cache
+    from model.qwen import Qwen3
+
+    model = Qwen3.load(MODEL_DIR, device="cuda", dtype=torch.bfloat16)
+    print(f"GPU: {torch.cuda.get_device_name(0)}, precision: {torch.bfloat16}")
+    return compare_cache(model)
+
+
 @app.local_entrypoint()
 def main(action: str = "check"):
     if action == "check":
@@ -222,6 +234,18 @@ def main(action: str = "check"):
 
     elif action == "benchmark":
         benchmark_gpu.remote()
+
+    elif action == "cache":
+        pairs = run_cache.remote()
+        print("Batch Input Output   TPS off   TPS on   Speedup   TPOT off/on ms   Peak off/on GiB")
+        for off, on in pairs:
+            ratio = on["tokens_per_second"] / off["tokens_per_second"]
+            print(
+                f"{on['size']:5} {on['input']:5} {on['output']:6} "
+                f"{off['tokens_per_second']:9.2f} {on['tokens_per_second']:8.2f} "
+                f"{ratio:8.2f}x {off['tpot_ms']:7.2f}/{on['tpot_ms']:.2f} "
+                f"{off['peak_gib']:9.3f}/{on['peak_gib']:.3f}"
+            )
 
     elif action == "static":
         rows = run_static.remote()

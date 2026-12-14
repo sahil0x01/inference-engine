@@ -9,7 +9,7 @@ uv venv --python 3.11
 source .venv/bin/activate
 uv pip install torch==2.15.0 transformers==4.57.6 pytest modal
 python engine.py
-python engine.py --static
+python engine.py --static --cache
 python -m pytest -q
 python benchmark.py
 ```
@@ -21,11 +21,12 @@ modal run modal_runner.py --action download
 modal run modal_runner.py --action benchmark
 modal run modal_runner.py --action context
 modal run modal_runner.py --action static
+modal run modal_runner.py --action cache
 ```
 
 ## Benchmarks
 
-Greedy decoding, no KV cache. Batch size 1 unless specified. Five runs after two warmups. Latencies in ms.
+Greedy decoding. KV caching is opt-in via `--cache` for either CPU demo. Batch size 1 unless specified. Five runs after two warmups. Latencies in ms.
 
 | 5 input → 30 output | Device | TTFT | TPOT | E2E | Tokens/s |
 |---|---|---:|---:|---:|---:|
@@ -56,3 +57,16 @@ Synthetic prompts, seed 42, fixed output length. Peak memory is PyTorch allocati
 | 8 | 40.21 | 1199.17 | 200.14 | 25.02 | 8.21× | 1.123 |
 | 16 | 43.72 | 1375.01 | 349.09 | 21.82 | 14.32× | 1.129 |
 | 32 | 39.14 | 1181.71 | 812.38 | 25.39 | 33.31× | 1.139 |
+
+### Stage 02 · KV cache on L4 BF16
+
+Paired static batches, seed 42. Each pair shows off → on. Cached decode uses native grouped-query attention for equal lengths.
+
+| Batch | Input → output | Total tok/s | Speedup | TPOT (ms) | Peak GiB |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 5 → 30 | 23.21 → 24.36 | 1.05× | 43.06 → 40.98 | 1.119 → 1.122 |
+| 8 | 5 → 30 | 183.48 → 189.82 | 1.03× | 43.59 → 41.98 | 1.125 → 1.150 |
+| 32 | 5 → 30 | 714.25 → 744.90 | 1.04× | 44.71 → 42.91 | 1.141 → 1.245 |
+| 1 | 512 → 128 | 23.80 → 24.84 | 1.04× | 42.01 → 40.24 | 1.133 → 1.197 |
+| 8 | 512 → 128 | 42.17 → 179.64 | 4.26× | 189.90 → 43.63 | 1.248 → 1.767 |
+| 1 | 1024 → 128 | 22.24 → 23.99 | 1.08× | 44.96 → 41.67 | 1.143 → 1.263 |

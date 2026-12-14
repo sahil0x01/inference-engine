@@ -33,7 +33,7 @@ class GroupedQueryAttention(nn.Module):
         self.q_norm = RMSNorm(self.head_dim, config.rms_norm_eps)
         self.k_norm = RMSNorm(self.head_dim, config.rms_norm_eps)
 
-    def forward(self, x, cos, sin):
+    def forward(self, x, cos, sin, cache=None, layer=0):
         batch, length, _ = x.shape
         shape = (batch, length, -1, self.head_dim)
         q = self.q_norm(self.q_proj(x).view(shape)).transpose(1, 2)
@@ -41,10 +41,15 @@ class GroupedQueryAttention(nn.Module):
         v = self.v_proj(x).view(shape).transpose(1, 2)
         q = rotate(q, cos, sin)
         k = rotate(k, cos, sin)
+        decoding = cache is not None and cache.size > 0
+        mask = None
+        if cache is not None:
+            k, v, mask = cache.write(layer, k, v)
+        native_gqa = decoding and q.is_cuda and mask is None
+        if not native_gqa:
+            k = k.repeat_interleave(self.groups, dim=1)
+            v = v.repeat_interleave(self.groups, dim=1)
         out = F.scaled_dot_product_attention(
-            q,
-            k.repeat_interleave(self.groups, dim=1),
-            v.repeat_interleave(self.groups, dim=1),
-            is_causal=True,
+            q, k, v, attn_mask=mask, is_causal=not decoding, enable_gqa=native_gqa
         )
         return self.o_proj(out.transpose(1, 2).reshape(batch, length, -1))

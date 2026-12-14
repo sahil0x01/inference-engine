@@ -3,6 +3,8 @@ from dataclasses import dataclass, field
 
 import torch
 
+from model.kv_cache import KVCache
+
 
 @dataclass
 class Request:
@@ -21,13 +23,15 @@ class TokenEvent:
 
 
 class StaticBatcher:
-    def __init__(self, model, batch_size, pad_token_id, eos_token_id=None):
+    def __init__(self, model, batch_size, pad_token_id, eos_token_id=None, *, use_cache=False):
         if batch_size < 1:
             raise ValueError("Batch size must be positive")
         self.model = model
         self.batch_size = batch_size
         self.pad_token_id = pad_token_id
         self.eos_token_id = eos_token_id
+        self.use_cache = use_cache
+        self.cache = None
         self.waiting = deque()
         self.active = []
         self.next_id = 0
@@ -50,7 +54,10 @@ class StaticBatcher:
         lengths = [len(r.prompt) for r in self.active]
         self.width = max(lengths)
         capacity = self.width + max(r.max_new_tokens for r in self.active)
-        buffer = torch.full((count, capacity), self.pad_token_id, dtype=torch.long)
+        if self.use_cache:
+            self.cache = KVCache(self.model, count, capacity - 1)
+        width = self.width if self.use_cache else capacity
+        buffer = torch.full((count, width), self.pad_token_id, dtype=torch.long)
         for row, request in enumerate(self.active):
             buffer[row, :lengths[row]] = torch.tensor(request.prompt)
         device = self.model.embed_tokens.weight.device
@@ -66,11 +73,16 @@ class StaticBatcher:
                 return []
             self._admit()
 
-        logits = self.model(
-            self.ids[:, :self.width],
-            last_only=True,
-            last_indices=None if self.uniform else self.ends,
-        )
+        last = None if self.uniform else self.ends
+        if self.cache is None:
+            logits = self.model(self.ids[:, :self.width], last_only=True, last_indices=last)
+        else:
+            logits = self.model(
+                self.ids,
+                last_only=True,
+                last_indices=None if self.cache.size else last,
+                cache=self.cache,
+            )
         predictions = logits[:, 0].argmax(dim=-1)
         events = []
         for request, token in zip(self.active, predictions.tolist()):
@@ -85,6 +97,9 @@ class StaticBatcher:
 
         if all(r.finish_reason is not None for r in self.active):
             self.active.clear()
+            self.cache = None
+        elif self.cache is not None:
+            self.ids = predictions[:, None]
         else:
             self.width += 1
             self.ends += 1
