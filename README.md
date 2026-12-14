@@ -46,3 +46,13 @@ python3 benchmark.py
 
 For each improvement, verify the generated IDs, repeat the workload and commit the code and new results together. Compute speedup from mean tokens/s relative to v0.1 on the same hardware. Record Modal GPU benchmarks separately with their own baseline.
 
+## Correctness checks
+
+With the environment above active, run the following from the project root.
+
+```bash
+uv pip install pytest
+python3 -m pytest test_correctness.py -v
+```
+
+The suite compares greedy token IDs against Hugging Face on five prompts, checks zero and one-token limits, and forces EOS to verify early stopping. Both paths currently share the same model forward pass, so these tests cover the generation loop. The reference uses `use_model_defaults=False` to keep Qwen's sampling defaults from overriding greedy decoding.
