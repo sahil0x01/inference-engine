@@ -2,6 +2,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from .ragged import RaggedStep
 from .rmsnorm import RMSNorm
 
 
@@ -41,6 +42,10 @@ class GroupedQueryAttention(nn.Module):
         v = self.v_proj(x).view(shape).transpose(1, 2)
         q = rotate(q, cos, sin)
         k = rotate(k, cos, sin)
+        if isinstance(cache, RaggedStep):
+            packed = [tensor[0].transpose(0, 1).contiguous() for tensor in (q, k, v)]
+            out = cache.attend(layer, *packed)
+            return self.o_proj(out.reshape(1, length, -1))
         decoding = cache is not None and cache.decoding
         mask = None
         if cache is not None:

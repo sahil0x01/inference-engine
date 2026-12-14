@@ -241,7 +241,7 @@ def compare_cache(model):
     return results
 
 
-def benchmark_continuous(model, *, token_budget=None):
+def benchmark_continuous(model, *, token_budget=None, compare_ragged=False):
     from statistics import median
     from time import sleep
 
@@ -264,7 +264,8 @@ def benchmark_continuous(model, *, token_budget=None):
         else:
             scheduler = ContinuousBatcher(
                 model, 4, pad_token_id=0, capacity=capacity,
-                token_budget=token_budget if mode == "chunked" else None,
+                token_budget=token_budget if mode in ("chunked", "ragged") else None,
+                ragged=mode == "ragged",
             )
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
@@ -304,7 +305,10 @@ def benchmark_continuous(model, *, token_budget=None):
             "peak_gib": torch.cuda.max_memory_allocated() / 1024**3,
         }
 
-    if token_budget is None:
+    if compare_ragged:
+        check_gpu_ragged(model)
+        results = {"chunked": [], "ragged": []}
+    elif token_budget is None:
         results = {"static": [], "continuous": []}
     else:
         check_gpu_chunk(model)
@@ -336,3 +340,24 @@ def check_gpu_chunk(model):
     print(f"Resumed chunk minimum logit cosine: {similarity:.6f}")
     if not similarity >= 0.999:
         raise RuntimeError("Chunked prefill logits diverged")
+
+@torch.inference_mode()
+def check_gpu_ragged(model):
+    from model.ragged import RaggedStep
+    from model.slot_cache import SlotCache
+
+    a, b = create_input_ids(128).view(2, 64).unbind()
+    cache = SlotCache(model, 2, 64)
+    model.forward_packed(
+        torch.cat((a[:63], b[:31])), RaggedStep(cache, [1, 0], [0, 0], [63, 31])
+    )
+    step = RaggedStep(cache, [1, 0], [63, 31], [1, 33])
+    actual = model.forward_packed(torch.cat((a[63:], b[31:])), step)
+    expected = model(torch.stack((a, b)), last_only=True)
+    similarity = torch.nn.functional.cosine_similarity(
+        expected.float(), actual.float(), dim=-1
+    ).min().item()
+    matches = torch.equal(actual.argmax(-1), expected.argmax(-1))
+    print(f"FlashAttention mixed tick: min logit cosine={similarity:.6f}, greedy match={matches}")
+    if not similarity >= 0.999:
+        raise RuntimeError("Ragged FlashAttention logits diverged")

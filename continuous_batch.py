@@ -1,16 +1,19 @@
 from collections import deque
+from itertools import chain
 
 import torch
 
+from model.ragged import RaggedStep
 from model.slot_cache import SlotCache
 from static_batch import Request, TokenEvent
 
 
 class ContinuousBatcher:
-    def __init__(self, model, batch_size, pad_token_id, eos_token_id=None, *, capacity, token_budget=None):
+    def __init__(self, model, batch_size, pad_token_id, eos_token_id=None, *, capacity, token_budget=None, ragged=False):
         if token_budget is not None and token_budget < batch_size:
             raise ValueError("Token budget must cover one decode token per slot")
         self.token_budget = token_budget
+        self.ragged = ragged
         self.prefill_offsets = {}
         self.model = model
         self.pad_token_id = pad_token_id
@@ -57,12 +60,36 @@ class ContinuousBatcher:
             step = self.cache.step(slots, counts, decoding=False, starts=starts)
         logits = self.model(ids, last_only=True, last_indices=last_indices, cache=step)
 
+        if decoding:
+            ends = [None] * len(slots)
+        return self._emit(slots, ends, logits)
+
+    def _run_ragged(self, decoding, prefilling, counts):
+        slots = decoding + prefilling
+        if not slots:
+            return []
+        decode_requests = [self.active[slot] for slot in decoding]
+        starts = [len(r.prompt) + len(r.output) - 1 for r in decode_requests]
+        starts.extend(self.prefill_offsets[slot] for slot in prefilling)
+        lengths = [1] * len(decoding) + counts
+        chunks = [
+            self.active[slot].prompt[start:start + count]
+            for slot, start, count in zip(prefilling, starts[len(decoding):], counts)
+        ]
+        ids = list(chain((r.output[-1] for r in decode_requests), chain.from_iterable(chunks)))
+        step = RaggedStep(self.cache, slots, starts, lengths)
+        logits = self.model.forward_packed(torch.tensor(ids, device=step.positions.device), step)
+        ends = [None] * len(decoding) + step.kv_lengths[len(decoding):]
+        return self._emit(slots, ends, logits)
+
+    def _emit(self, slots, ends, logits):
         events = []
         tokens = logits[:, 0].argmax(-1).tolist()
-        for row, (slot, request, token) in enumerate(zip(slots, requests, tokens)):
-            if not decoding:
-                if ends[row] < len(request.prompt):
-                    self.prefill_offsets[slot] = ends[row]
+        for slot, end, token in zip(slots, ends, tokens):
+            request = self.active[slot]
+            if end is not None:
+                if end < len(request.prompt):
+                    self.prefill_offsets[slot] = end
                     continue
                 del self.prefill_offsets[slot]
             request.output.append(token)
@@ -96,6 +123,8 @@ class ContinuousBatcher:
             prefilling.append(slot)
             counts.append(count)
 
+        if self.ragged:
+            return self._run_ragged(decoding, prefilling, counts)
         return self._run(decoding, decoding=True) + self._run(
             prefilling, decoding=False, counts=counts
         )

@@ -24,6 +24,7 @@ modal run modal_runner.py --action static
 modal run modal_runner.py --action cache
 modal run modal_runner.py --action continuous
 modal run modal_runner.py --action chunked
+modal run modal_runner.py --action ragged
 ```
 
 ## Benchmarks
@@ -90,3 +91,12 @@ Four slots, 16 staggered requests, 256–1024 input tokens, 4–32 output tokens
 |---|---:|---:|---:|---:|---:|
 | Full prompt | 69.56 | 914.28 | 1721.28 | 90.87 | 1.616 |
 | Chunked, budget 256 | 46.07 | 1873.27 | 2931.77 | 91.58 | 1.601 |
+
+### Stage 05 · Ragged FlashAttention on L4 BF16
+
+Same Stage 04 workload and 256-token budget. Three runs after one warmup. The packed path runs decode and prefill together.
+
+| Attention path | Total tok/s | TTFT p50 (ms) | E2E p50 (ms) | ITL p99 (ms) | Peak GiB |
+|---|---:|---:|---:|---:|---:|
+| Dense chunked | 46.20 | 1882.86 | 2930.46 | 94.90 | 1.601 |
+| Ragged FlashAttention | 63.18 | 1088.31 | 1817.11 | 55.19 | 1.579 |

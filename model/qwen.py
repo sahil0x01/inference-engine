@@ -45,9 +45,7 @@ class Qwen3(nn.Module):
             positions = torch.arange(input_ids.size(1), device=x.device).unsqueeze(0)
         else:
             positions = cache.prepare(input_ids, last_indices)
-        cos, sin = rotary_factors(positions, self.config, x.dtype)
-        for index, layer in enumerate(self.layers):
-            x = layer(x, cos, sin, cache, index)
+        x = self._layers(x, positions, cache)
         if cache is not None:
             cache.advance(input_ids.size(1))
         if last_indices is not None:
@@ -56,3 +54,13 @@ class Qwen3(nn.Module):
         elif last_only:
             x = x[:, -1:, :]
         return self.lm_head(self.norm(x))
+
+    def forward_packed(self, input_ids, step):
+        x = self._layers(self.embed_tokens(input_ids[None, :]), step.positions, step)
+        return self.lm_head(self.norm(x[0, step.last_indices, :])).unsqueeze(1)
+
+    def _layers(self, x, positions, cache):
+        cos, sin = rotary_factors(positions, self.config, x.dtype)
+        for index, layer in enumerate(self.layers):
+            x = layer(x, cos, sin, cache, index)
+        return x
