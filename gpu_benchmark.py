@@ -1,0 +1,165 @@
+from statistics import mean
+from time import perf_counter
+
+import torch
+
+from generation import generate
+
+
+def create_input_ids(input_length, device="cuda"):
+    generator = torch.Generator().manual_seed(42)
+    ids = torch.randint(0, 150000, (1, input_length), generator=generator)
+    return ids.to(device)
+
+
+def benchmark_workload(
+    model,
+    input_ids,
+    max_new_tokens,
+    *,
+    eos_token_id=None,
+    warmup_runs=2,
+    benchmark_runs=5,
+    show_stages=False,
+):
+    print(f"Input tokens: {input_ids.shape[1]}")
+    print(f"Max output tokens: {max_new_tokens}")
+    print("\nWarming up...")
+
+    for i in range(warmup_runs):
+        generate(
+            model=model,
+            input_ids=input_ids,
+            eos_token_id=eos_token_id,
+            max_new_tokens=max_new_tokens,
+        )
+
+        torch.cuda.synchronize()
+
+        print(f"Warmup {i + 1}/{warmup_runs} complete")
+    print("\nRunning benchmarks...")
+
+    results = []
+
+    for i in range(benchmark_runs):
+        token_times = []
+
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+
+        start = perf_counter()
+
+        generated_ids = generate(
+            model=model,
+            input_ids=input_ids,
+            eos_token_id=eos_token_id,
+            max_new_tokens=max_new_tokens,
+            token_times=token_times,
+        )
+
+        torch.cuda.synchronize()
+
+        num_tokens = generated_ids.shape[1]
+
+        if len(token_times) != num_tokens:
+            raise RuntimeError("Missing token timestamps")
+        if eos_token_id is None and num_tokens != max_new_tokens:
+            raise RuntimeError("Fixed-length workload stopped early")
+
+        if num_tokens < 2:
+            raise ValueError("Need at least two generated tokens")
+
+        ttft = token_times[0] - start
+
+        e2e = token_times[-1] - start
+
+        tpot = (e2e - ttft) / (num_tokens - 1)
+
+        throughput = num_tokens / e2e
+
+        peak_memory = torch.cuda.max_memory_allocated() / 1024**3
+        itl = [
+            (token_times[j] - token_times[j - 1]) * 1000
+            for j in range(1, len(token_times))
+        ]
+        results.append(
+            {
+                "ttft": ttft * 1000,
+                "tpot": tpot * 1000,
+                "e2e": e2e * 1000,
+                "throughput": throughput,
+                "peak_memory": peak_memory,
+                "itl": itl,
+            }
+        )
+
+        print(
+            f"Run {i + 1} | "
+            f"TTFT: {ttft * 1000:.2f} ms | "
+            f"TPOT: {tpot * 1000:.2f} ms | "
+            f"E2E: {e2e * 1000:.2f} ms | "
+            f"TPS: {throughput:.2f} | "
+            f"Memory: {peak_memory:.3f} GiB | "
+            f"Tokens: {num_tokens}"
+        )
+    avg_ttft = mean(r["ttft"] for r in results)
+    avg_tpot = mean(r["tpot"] for r in results)
+    avg_e2e = mean(r["e2e"] for r in results)
+    avg_tps = mean(r["throughput"] for r in results)
+
+    peak_memory = max(r["peak_memory"] for r in results)
+
+    all_itl = [latency for result in results for latency in result["itl"]]
+
+    itl_tensor = torch.tensor(all_itl)
+
+    p50 = torch.quantile(itl_tensor, 0.50).item()
+    p90 = torch.quantile(itl_tensor, 0.90).item()
+    p99 = torch.quantile(itl_tensor, 0.99).item()
+
+    print("\n===== GPU Benchmark Results =====")
+
+    print(f"Average TTFT: {avg_ttft:.2f} ms")
+    print(f"Average TPOT: {avg_tpot:.2f} ms")
+    print(f"Average E2E: {avg_e2e:.2f} ms")
+    print(f"Average TPS: {avg_tps:.2f} tokens/sec")
+    print(f"Peak GPU memory: {peak_memory:.3f} GiB")
+
+    print("\n===== Inter-Token Latency =====")
+
+    print(f"ITL p50: {p50:.2f} ms")
+    print(f"ITL p90: {p90:.2f} ms")
+    print(f"ITL p99: {p99:.2f} ms")
+
+    summary = {
+        "input_tokens": input_ids.shape[1],
+        "output_tokens": num_tokens,
+        "ttft": avg_ttft,
+        "tpot": avg_tpot,
+        "e2e": avg_e2e,
+        "throughput": avg_tps,
+        "peak_memory": peak_memory,
+        "itl_p50": p50,
+        "itl_p90": p90,
+        "itl_p99": p99,
+    }
+
+    if not show_stages:
+        return summary
+
+    print("\n===== Decode latency by generation stage =====")
+
+    min_steps = min(len(r["itl"]) for r in results)
+
+    for start_idx in range(0, min_steps, 5):
+        end_idx = min(start_idx + 5, min_steps)
+
+        latencies = [
+            latency
+            for result in results
+            for latency in result["itl"][start_idx:end_idx]
+        ]
+
+        print(f"Tokens {start_idx + 2}-{end_idx + 1}: " f"{mean(latencies):.2f} ms")
+
+    return summary

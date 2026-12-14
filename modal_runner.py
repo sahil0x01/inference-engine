@@ -11,7 +11,7 @@ image = (
         "safetensors",
         "numpy",
     )
-    .add_local_python_source("model", "generation")
+    .add_local_python_source("model", "generation", "gpu_benchmark")
 )
 
 volume = modal.Volume.from_name(
@@ -166,151 +166,35 @@ def run_inference():
 )
 def benchmark_gpu():
     import torch
-
-    from time import perf_counter
-    from statistics import mean
     from transformers import AutoTokenizer
 
+    from gpu_benchmark import benchmark_workload
     from model.qwen import Qwen3
-    from generation import generate
-
-    device = "cuda"
-    dtype = torch.bfloat16
-
-    prompt = "The capital of France is"
-    max_new_tokens = 30
-    warmup_runs = 2
-    benchmark_runs = 5
 
     tokenizer = AutoTokenizer.from_pretrained(MODEL_DIR, local_files_only=True)
+    model = Qwen3.load(MODEL_DIR, device="cuda", dtype=torch.bfloat16)
+    prompt = "The capital of France is"
+    input_ids = tokenizer(prompt, return_tensors="pt").input_ids.to("cuda")
+    print(f"GPU: {torch.cuda.get_device_name(0)}, precision: {torch.bfloat16}")
+    return benchmark_workload(
+        model, input_ids, 30, eos_token_id=tokenizer.eos_token_id, show_stages=True
+    )
 
-    model = Qwen3.load(MODEL_DIR, device=device, dtype=dtype)
 
-    input_ids = tokenizer(prompt, return_tensors="pt").input_ids.to(device)
+@app.function(image=image, gpu="L4", volumes={"/models": volume}, timeout=900)
+def benchmark_context():
+    import torch
 
-    print(f"GPU: {torch.cuda.get_device_name(0)}")
-    print(f"Precision: {dtype}")
-    print(f"Input tokens: {input_ids.shape[1]}")
-    print(f"Max output tokens: {max_new_tokens}")
+    from gpu_benchmark import benchmark_workload, create_input_ids
+    from model.qwen import Qwen3
 
-    print("\nWarming up...")
-
-    for i in range(warmup_runs):
-        generate(
-            model=model,
-            input_ids=input_ids,
-            eos_token_id=tokenizer.eos_token_id,
-            max_new_tokens=max_new_tokens,
-        )
-
-        torch.cuda.synchronize()
-
-        print(f"Warmup {i + 1}/{warmup_runs} complete")
-    print("\nRunning benchmarks...")
-
-    results = []
-
-    for i in range(benchmark_runs):
-        token_times = []
-
-        torch.cuda.synchronize()
-        torch.cuda.reset_peak_memory_stats()
-
-        start = perf_counter()
-
-        generated_ids = generate(
-            model=model,
-            input_ids=input_ids,
-            eos_token_id=tokenizer.eos_token_id,
-            max_new_tokens=max_new_tokens,
-            token_times=token_times,
-        )
-
-        torch.cuda.synchronize()
-
-        num_tokens = generated_ids.shape[1]
-
-        assert len(token_times) == num_tokens
-
-        if num_tokens < 2:
-            raise ValueError("Need at least two generated tokens")
-
-        ttft = token_times[0] - start
-
-        e2e = token_times[-1] - start
-
-        tpot = (e2e - ttft) / (num_tokens - 1)
-
-        throughput = num_tokens / e2e
-
-        peak_memory = torch.cuda.max_memory_allocated() / 1024**3
-        itl = [
-            (token_times[j] - token_times[j - 1]) * 1000
-            for j in range(1, len(token_times))
-        ]
-        results.append(
-            {
-                "ttft": ttft * 1000,
-                "tpot": tpot * 1000,
-                "e2e": e2e * 1000,
-                "throughput": throughput,
-                "peak_memory": peak_memory,
-                "itl": itl,
-            }
-        )
-
-        print(
-            f"Run {i + 1} | "
-            f"TTFT: {ttft * 1000:.2f} ms | "
-            f"TPOT: {tpot * 1000:.2f} ms | "
-            f"E2E: {e2e * 1000:.2f} ms | "
-            f"TPS: {throughput:.2f} | "
-            f"Memory: {peak_memory:.3f} GiB | "
-            f"Tokens: {num_tokens}"
-        )
-    avg_ttft = mean(r["ttft"] for r in results)
-    avg_tpot = mean(r["tpot"] for r in results)
-    avg_e2e = mean(r["e2e"] for r in results)
-    avg_tps = mean(r["throughput"] for r in results)
-
-    peak_memory = max(r["peak_memory"] for r in results)
-
-    all_itl = [latency for result in results for latency in result["itl"]]
-
-    itl_tensor = torch.tensor(all_itl)
-
-    p50 = torch.quantile(itl_tensor, 0.50).item()
-    p90 = torch.quantile(itl_tensor, 0.90).item()
-    p99 = torch.quantile(itl_tensor, 0.99).item()
-
-    print("\n===== GPU Benchmark Results =====")
-
-    print(f"Average TTFT: {avg_ttft:.2f} ms")
-    print(f"Average TPOT: {avg_tpot:.2f} ms")
-    print(f"Average E2E: {avg_e2e:.2f} ms")
-    print(f"Average TPS: {avg_tps:.2f} tokens/sec")
-    print(f"Peak GPU memory: {peak_memory:.3f} GiB")
-
-    print("\n===== Inter-Token Latency =====")
-
-    print(f"ITL p50: {p50:.2f} ms")
-    print(f"ITL p90: {p90:.2f} ms")
-    print(f"ITL p99: {p99:.2f} ms")
-
-    print("\n===== Decode latency by generation stage =====")
-
-    min_steps = min(len(r["itl"]) for r in results)
-
-    for start_idx in range(0, min_steps, 5):
-        end_idx = min(start_idx + 5, min_steps)
-
-        latencies = [
-            latency
-            for result in results
-            for latency in result["itl"][start_idx:end_idx]
-        ]
-
-        print(f"Tokens {start_idx + 2}-{end_idx + 1}: " f"{mean(latencies):.2f} ms")
+    model = Qwen3.load(MODEL_DIR, device="cuda", dtype=torch.bfloat16)
+    print(f"GPU: {torch.cuda.get_device_name(0)}, precision: {torch.bfloat16}")
+    workloads = [(5, 30), (128, 128), (512, 128), (1024, 128)]
+    return [
+        benchmark_workload(model, create_input_ids(length), budget)
+        for length, budget in workloads
+    ]
 
 
 @app.local_entrypoint()
@@ -326,6 +210,16 @@ def main(action: str = "check"):
 
     elif action == "benchmark":
         benchmark_gpu.remote()
+
+    elif action == "context":
+        results = benchmark_context.remote()
+        print("Input Output TTFT(ms) TPOT(ms)   TPS    E2E(ms)  Peak(GiB)  p99(ms)")
+        for row in results:
+            print(
+                f"{row['input_tokens']:5} {row['output_tokens']:6} "
+                f"{row['ttft']:8.2f} {row['tpot']:8.2f} {row['throughput']:6.2f} "
+                f"{row['e2e']:10.2f} {row['peak_memory']:9.3f} {row['itl_p99']:8.2f}"
+            )
 
     else:
         raise ValueError(f"Unknown action: {action}")
