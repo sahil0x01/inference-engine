@@ -2,6 +2,12 @@ import torch
 from torch import nn
 
 
+def rms_norm(x, weight, eps):
+    values = x.float()
+    scale = torch.rsqrt(values.square().mean(dim=-1, keepdim=True) + eps)
+    return (values * scale).to(x.dtype) * weight
+
+
 class RMSNorm(nn.Module):
     def __init__(self, width, eps):
         super().__init__()
@@ -9,6 +15,4 @@ class RMSNorm(nn.Module):
         self.eps = eps
 
     def forward(self, x):
-        values = x.float()
-        scale = torch.rsqrt(values.square().mean(dim=-1, keepdim=True) + self.eps)
-        return (values * scale).to(x.dtype) * self.weight
+        return rms_norm(x, self.weight, self.eps)

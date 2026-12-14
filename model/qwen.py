@@ -8,12 +8,14 @@ from .attention import rotary_factors
 from .block import Block
 from .config import Qwen3Config
 from .rmsnorm import RMSNorm
+from .packed import PackedOperations
 
 
 class Qwen3(nn.Module):
     def __init__(self, config: Qwen3Config):
         super().__init__()
         self.config = config
+        self.packed = PackedOperations()
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         self.layers = nn.ModuleList(Block(config) for _ in range(config.num_hidden_layers))
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
@@ -55,9 +57,27 @@ class Qwen3(nn.Module):
             x = x[:, -1:, :]
         return self.lm_head(self.norm(x))
 
+    def configure_packed_compile(self, backend="inductor"):
+        self.packed = PackedOperations(backend)
+
     def forward_packed(self, input_ids, step):
-        x = self._layers(self.embed_tokens(input_ids[None, :]), step.positions, step)
-        return self.lm_head(self.norm(x[0, step.last_indices, :])).unsqueeze(1)
+        ops = self.packed
+        hidden, cos, sin = ops.embeddings(input_ids, step.positions, self.embed_tokens.weight, self.config)
+        eps = self.config.rms_norm_eps
+        for index, layer in enumerate(self.layers):
+            attention = layer.self_attn
+            query, key, value = ops.qkv(
+                hidden, cos, sin, layer.input_layernorm.weight,
+                attention.q_proj.weight, attention.k_proj.weight, attention.v_proj.weight,
+                attention.q_norm.weight, attention.k_norm.weight, eps, attention.head_dim,
+            )
+            attended = step.attend(index, query, key, value)
+            mlp = layer.mlp
+            hidden = ops.mlp(
+                hidden, attended, attention.o_proj.weight, layer.post_attention_layernorm.weight,
+                mlp.gate_proj.weight, mlp.up_proj.weight, mlp.down_proj.weight, eps,
+            )
+        return ops.logits(hidden, step.last_indices, self.norm.weight, self.lm_head.weight, eps)
 
     def _layers(self, x, positions, cache):
         cos, sin = rotary_factors(positions, self.config, x.dtype)

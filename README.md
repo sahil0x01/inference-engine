@@ -30,6 +30,7 @@ modal run modal_runner.py --action compare-stage06
 modal run modal_runner.py --action prefix
 modal run modal_runner.py --action graphs
 modal run modal_runner.py --action overlap
+modal run modal_runner.py --action compile
 ```
 
 ## Benchmarks
@@ -164,3 +165,25 @@ Our engine and [the author's pinned Stage 06](https://github.com/GuyOnWifi/vllm-
 | 8 | Overlap | 331.66 | 49.25 | 10.60 | 51.57 | 2.145 |
 
 At 8 requests/s, overlap ITL p99 was 44.47, 43.75, and 66.50 ms across the three trials.
+
+### Stage 10 · torch.compile and tuning on L4 BF16
+
+All runs use overlap scheduling, prefix caching, and CUDA graphs. Two measured trials per setting after warmup. Timed trials start with an empty prefix index.
+
+**Backlog** — 72 requests queued together, 519 input tokens on average, and 64 output tokens each.
+
+| Mode | Token budget | KV pages | Slots / largest graph | Total tok/s | TTFT p50 (ms) | TPOT p50 (ms) | ITL p99 (ms) | Preemptions | Peak GiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Eager | 512 | 2048 | 64 | 1076.39 | 1627.41 | 32.73 | 80.53 | 2 | 4.902 |
+| Compile | 512 | 2048 | 64 | 1401.59 | 1181.07 | 25.45 | 58.33 | 2 | 4.902 |
+| Compile | 1024 | 2048 | 64 | 1524.79 | 682.99 | 28.30 | 45.32 | 3 | 4.909 |
+| Compile | 2048 | 2048 | 64 | 1504.26 | 623.71 | 29.50 | 73.14 | 4 | 4.938 |
+| Compile, expanded | 2048 | 4096 | 128 | 1725.66 | 609.17 | 31.09 | 71.26 | 0 | 8.527 |
+
+**Low load** — 12 requests arrive at 1.8 requests/s.
+
+| Mode | Total tok/s | TTFT p50 (ms) | TPOT p50 (ms) | ITL p99 (ms) |
+|---|---:|---:|---:|---:|
+| Eager | 115.75 | 47.17 | 7.69 | 21.72 |
+| Compile, budget 512 | 117.57 | 32.84 | 6.20 | 6.57 |
+| Compile, expanded | 117.57 | 32.62 | 6.20 | 6.61 |
