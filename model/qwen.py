@@ -1,0 +1,50 @@
+from pathlib import Path
+
+import torch
+from safetensors.torch import load_file
+from torch import nn
+
+from .attention import rotary_factors
+from .block import Block
+from .config import Qwen3Config
+from .rmsnorm import RMSNorm
+
+
+class Qwen3(nn.Module):
+    def __init__(self, config: Qwen3Config):
+        super().__init__()
+        self.config = config
+        self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
+        self.layers = nn.ModuleList(Block(config) for _ in range(config.num_hidden_layers))
+        self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
+        self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+        if config.tie_word_embeddings:
+            self.lm_head.weight = self.embed_tokens.weight
+
+    @classmethod
+    def load(cls, directory, device="cpu", dtype=torch.float32):
+        path = Path(directory)
+        config = Qwen3Config.from_json(path / "config.json")
+        with torch.device("meta"):
+            model = cls(config)
+
+        weights = {
+            name.removeprefix("model."): tensor
+            for name, tensor in load_file(path / "model.safetensors").items()
+        }
+        if config.tie_word_embeddings:
+            weights["lm_head.weight"] = weights["embed_tokens.weight"]
+        model.load_state_dict(weights, strict=True, assign=True)
+        if config.tie_word_embeddings:
+            model.lm_head.weight = model.embed_tokens.weight
+        return model.to(device=device, dtype=dtype).eval()
+
+    def forward(self, input_ids, *, last_only=False):
+        x = self.embed_tokens(input_ids)
+        positions = torch.arange(input_ids.size(1), device=x.device).unsqueeze(0)
+        cos, sin = rotary_factors(positions, self.config, x.dtype)
+        for layer in self.layers:
+            x = layer(x, cos, sin)
+        if last_only:
+            x = x[:, -1:, :]
+        return self.lm_head(self.norm(x))

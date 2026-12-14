@@ -1,15 +1,32 @@
-from types import SimpleNamespace
-
 import pytest
 import torch
 
-from transformers import GenerationConfig
+from transformers import AutoModelForCausalLM, GenerationConfig
 
-from engine import model, tokenizer, generate
+from engine import MODEL_ID, generate, model, tokenizer
+
+
+@pytest.fixture(scope="module")
+def reference():
+    return AutoModelForCausalLM.from_pretrained(MODEL_ID, dtype=torch.float32).eval()
 
 
 @torch.inference_mode()
-def reference_generate(input_ids, max_new_tokens):
+def test_logits(reference):
+    ids = tokenizer("The capital of France is", return_tensors="pt").input_ids
+    ids = torch.cat((ids, ids.flip(1)), dim=0)
+    expected = reference(ids, use_cache=False).logits
+    actual = model(ids)
+    torch.testing.assert_close(actual, expected, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(model(ids, last_only=True), expected[:, -1:], atol=1e-4, rtol=1e-4)
+
+
+def test_weight_tying():
+    assert model.lm_head.weight is model.embed_tokens.weight
+
+
+@torch.inference_mode()
+def reference_generate(reference, input_ids, max_new_tokens):
     config = GenerationConfig(
         max_new_tokens=max_new_tokens,
         do_sample=False,
@@ -18,7 +35,7 @@ def reference_generate(input_ids, max_new_tokens):
         pad_token_id=tokenizer.pad_token_id,
     )
 
-    output_ids = model.generate(
+    output_ids = reference.generate(
         input_ids=input_ids,
         attention_mask=torch.ones_like(input_ids),
         generation_config=config,
@@ -41,9 +58,9 @@ def reference_generate(input_ids, max_new_tokens):
     ],
     ids=["geography", "mathematics", "programming", "story", "short_prompt"],
 )
-def test_greedy_generation(prompt, max_new_tokens):
+def test_greedy_generation(reference, prompt, max_new_tokens):
     input_ids = tokenizer(prompt, return_tensors="pt").input_ids
-    expected = reference_generate(input_ids, max_new_tokens)
+    expected = reference_generate(reference, input_ids, max_new_tokens)
     actual = generate(input_ids, max_new_tokens)
 
     assert actual.shape == expected.shape
@@ -57,11 +74,11 @@ def test_greedy_generation(prompt, max_new_tokens):
         )
 
 
-def test_single_token():
+def test_single_token(reference):
     input_ids = tokenizer("Hello", return_tensors="pt").input_ids
     actual = generate(input_ids, max_new_tokens=1)
     assert actual.shape == (1, 1)
-    assert torch.equal(actual, reference_generate(input_ids, 1))
+    assert torch.equal(actual, reference_generate(reference, input_ids, 1))
 
 
 def test_zero_tokens():
@@ -71,13 +88,12 @@ def test_zero_tokens():
 
 
 def test_eos_stopping(monkeypatch):
-    # Force EOS on the first step without relying on a particular prompt.
     eos = tokenizer.eos_token_id
 
-    def predict_eos(input_ids, use_cache):
+    def predict_eos(input_ids, last_only):
         logits = torch.zeros(1, 1, model.config.vocab_size)
         logits[0, 0, eos] = 1
-        return SimpleNamespace(logits=logits)
+        return logits
 
     monkeypatch.setattr(model, "forward", predict_eos)
     input_ids = tokenizer("Hello", return_tensors="pt").input_ids

@@ -1,25 +1,24 @@
-import torch
-from transformers import AutoTokenizer, AutoModelForCausalLM
 from time import perf_counter
+
+import torch
+from huggingface_hub import snapshot_download
+from transformers import AutoTokenizer
+
+from model.qwen import Qwen3
 
 MODEL_ID = "Qwen/Qwen3-0.6B"
 
 tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
-
-
-model = AutoModelForCausalLM.from_pretrained(MODEL_ID, dtype=torch.float32)
-
-model.eval()
+checkpoint = snapshot_download(MODEL_ID, allow_patterns=["config.json", "model.safetensors"])
+model = Qwen3.load(checkpoint)
 
 
 @torch.inference_mode()
 def generate(input_ids, max_new_tokens=20, token_times=None):
     prompt_length = input_ids.shape[1]
 
-    for step in range(max_new_tokens):
-        outputs = model(input_ids, use_cache=False)
-
-        logits = outputs.logits[:, -1, :]
+    for _ in range(max_new_tokens):
+        logits = model(input_ids, last_only=True)[:, -1, :]
 
         next_token_id = torch.argmax(logits, dim=-1, keepdim=True)
 
