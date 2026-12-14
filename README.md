@@ -23,6 +23,7 @@ modal run modal_runner.py --action context
 modal run modal_runner.py --action static
 modal run modal_runner.py --action cache
 modal run modal_runner.py --action continuous
+modal run modal_runner.py --action chunked
 ```
 
 ## Benchmarks
@@ -80,3 +81,12 @@ Four slots, 16 staggered requests, 32–128 input tokens and 4–32 output token
 |---|---:|---:|---:|---:|---:|
 | Static | 42.77 | 2320.59 | 3008.48 | 50.64 | 1.197 |
 | Continuous | 68.64 | 878.90 | 1732.96 | 91.69 | 1.192 |
+
+### Stage 04 · Chunked prefill on L4 BF16
+
+Four slots, 16 staggered requests, 256–1024 input tokens, 4–32 output tokens. Three runs after one warmup per mode. The budget counts real input tokens per tick. Both modes run separate decode and prefill passes.
+
+| Prefill | Total tok/s | TTFT p50 (ms) | E2E p50 (ms) | ITL p99 (ms) | Peak GiB |
+|---|---:|---:|---:|---:|---:|
+| Full prompt | 69.56 | 914.28 | 1721.28 | 90.87 | 1.616 |
+| Chunked, budget 256 | 46.07 | 1873.27 | 2931.77 | 91.58 | 1.601 |

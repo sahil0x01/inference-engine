@@ -50,6 +50,6 @@ class GroupedQueryAttention(nn.Module):
             k = k.repeat_interleave(self.groups, dim=1)
             v = v.repeat_interleave(self.groups, dim=1)
         out = F.scaled_dot_product_attention(
-            q, k, v, attn_mask=mask, is_causal=not decoding, enable_gqa=native_gqa
+            q, k, v, attn_mask=mask, is_causal=not decoding and mask is None, enable_gqa=native_gqa
         )
         return self.o_proj(out.transpose(1, 2).reshape(batch, length, -1))

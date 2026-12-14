@@ -222,7 +222,7 @@ def run_cache():
 
 
 @app.function(image=image, gpu="L4", volumes={"/models": volume}, timeout=600)
-def run_continuous():
+def run_continuous(token_budget=None):
     import torch
 
     from gpu_benchmark import benchmark_continuous
@@ -230,7 +230,7 @@ def run_continuous():
 
     model = Qwen3.load(MODEL_DIR, device="cuda", dtype=torch.bfloat16)
     print(f"GPU: {torch.cuda.get_device_name(0)}, precision: {torch.bfloat16}")
-    return benchmark_continuous(model)
+    return benchmark_continuous(model, token_budget=token_budget)
 
 
 @app.local_entrypoint()
@@ -259,8 +259,9 @@ def main(action: str = "check"):
                 f"{off['peak_gib']:9.3f}/{on['peak_gib']:.3f}"
             )
 
-    elif action == "continuous":
-        for mode, row in run_continuous.remote().items():
+    elif action in ("continuous", "chunked"):
+        budget = 256 if action == "chunked" else None
+        for mode, row in run_continuous.remote(budget).items():
             print(mode, {key: round(value, 3) for key, value in row.items()})
 
     elif action == "static":

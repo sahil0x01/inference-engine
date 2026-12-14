@@ -241,15 +241,16 @@ def compare_cache(model):
     return results
 
 
-def benchmark_continuous(model):
+def benchmark_continuous(model, *, token_budget=None):
     from statistics import median
     from time import sleep
 
     from continuous_batch import ContinuousBatcher
     from static_batch import StaticBatcher
 
-    prompts = create_input_ids(16 * 128, device="cpu").view(16, 128).tolist()
-    lengths = (32, 128, 64, 128)
+    lengths = (32, 128, 64, 128) if token_budget is None else (256, 1024, 384, 768)
+    width = max(lengths)
+    prompts = create_input_ids(16 * width, device="cpu").view(16, width).tolist()
     budgets = (4, 32, 8, 24)
     workload = [
         (0.12 * (i // 2), prompt[:lengths[i % 4]], budgets[i % 4])
@@ -261,7 +262,10 @@ def benchmark_continuous(model):
         if mode == "static":
             scheduler = StaticBatcher(model, 4, pad_token_id=0, use_cache=True)
         else:
-            scheduler = ContinuousBatcher(model, 4, pad_token_id=0, capacity=capacity)
+            scheduler = ContinuousBatcher(
+                model, 4, pad_token_id=0, capacity=capacity,
+                token_budget=token_budget if mode == "chunked" else None,
+            )
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
         start = perf_counter()
@@ -300,7 +304,11 @@ def benchmark_continuous(model):
             "peak_gib": torch.cuda.max_memory_allocated() / 1024**3,
         }
 
-    results = {"static": [], "continuous": []}
+    if token_budget is None:
+        results = {"static": [], "continuous": []}
+    else:
+        check_gpu_chunk(model)
+        results = {"continuous": [], "chunked": []}
     for trial in range(4):
         modes = tuple(results)
         for mode in modes if trial % 2 == 0 else reversed(modes):
@@ -312,3 +320,19 @@ def benchmark_continuous(model):
         mode: {name: mean(row[name] for row in runs) for name in runs[0]}
         for mode, runs in results.items()
     }
+
+@torch.inference_mode()
+def check_gpu_chunk(model):
+    from model.slot_cache import SlotCache
+
+    ids = create_input_ids(64)
+    cache = SlotCache(model, 1, 64)
+    model(ids[:, :31], cache=cache.step([0], [31], decoding=False))
+    actual = model(ids[:, 31:], cache=cache.step([0], [33], decoding=False, starts=[31]))
+    expected = model(ids)[:, 31:]
+    similarity = torch.nn.functional.cosine_similarity(
+        expected.float(), actual.float(), dim=-1
+    ).min().item()
+    print(f"Resumed chunk minimum logit cosine: {similarity:.6f}")
+    if not similarity >= 0.999:
+        raise RuntimeError("Chunked prefill logits diverged")
