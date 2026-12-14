@@ -25,6 +25,9 @@ class ContinuousBatcher:
             raise ValueError("Prefix caching requires a paged KV cache")
         self.prefix_cache = prefix_cache
         self.ragged = ragged or self.paged
+        self.cuda_decode = None
+        self.decode_wrapper_steps = 0
+        self.mixed_steps = 0
         self.preemptions = 0
         self.prefill_offsets = {}
         self.model = model
@@ -40,6 +43,22 @@ class ContinuousBatcher:
         self.waiting = deque()
         self.active = {}
         self.next_id = 0
+
+    def enable_cuda_decode(self, buckets, *, replay=True):
+        from model.cuda_decode import CudaDecode
+
+        buckets = tuple(buckets)
+        if not buckets or min(buckets) < 1:
+            raise ValueError("Expected positive decode batch sizes")
+        if not self.paged or self.cache.workspace is None:
+            raise ValueError("CUDA decode requires a CUDA paged KV cache")
+        if self.cuda_decode is not None or self.active or self.waiting:
+            raise ValueError("Configure CUDA decode before serving requests")
+        scratch_pages = self.cache.pages_for(max(buckets))
+        if len(self.cache.free) <= scratch_pages:
+            raise ValueError("KV pool needs room for scratch and request pages")
+        self.cuda_decode = CudaDecode(self.model, self.cache, buckets, replay=replay)
+        self.num_pages -= scratch_pages
 
     def submit(self, prompt, max_new_tokens):
         tokens = tuple(prompt)
@@ -97,17 +116,25 @@ class ContinuousBatcher:
             for slot, start, count in zip(prefilling, starts[len(decoding):], counts)
         ]
         ids = list(chain((r.output[-1] for r in decode_requests), chain.from_iterable(chunks)))
-        if self.paged:
-            step = self.cache.step(slots, starts, lengths)
+        if decoding and prefilling:
+            self.mixed_steps += 1
+        if not prefilling and self.cuda_decode is not None and self.cuda_decode.supports(len(ids)):
+            logits = self.cuda_decode.run(slots, starts, ids)
+            self.decode_wrapper_steps += 1
+            lengths_after = [start + 1 for start in starts]
         else:
-            step = RaggedStep(self.cache, slots, starts, lengths)
-        logits = self.model.forward_packed(torch.tensor(ids, device=step.positions.device), step)
+            if self.paged:
+                step = self.cache.step(slots, starts, lengths)
+            else:
+                step = RaggedStep(self.cache, slots, starts, lengths)
+            logits = self.model.forward_packed(torch.tensor(ids, device=step.positions.device), step)
+            lengths_after = step.kv_lengths
         if self.prefix_cache:
-            for slot, start, end in zip(slots, starts, step.kv_lengths):
+            for slot, start, end in zip(slots, starts, lengths_after):
                 request = self.active[slot]
                 tokens = request.prompt + tuple(request.output)
                 self.cache.publish(slot, tokens, start, end)
-        ends = [None] * len(decoding) + step.kv_lengths[len(decoding):]
+        ends = [None] * len(decoding) + lengths_after[len(decoding):]
         return self._emit(slots, ends, logits)
 
     def _emit(self, slots, ends, logits):

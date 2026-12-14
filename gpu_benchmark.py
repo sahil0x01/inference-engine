@@ -466,3 +466,105 @@ def benchmark_prefix(model):
         mode: {key: mean(row[key] for row in rows) for key in rows[0]}
         for mode, rows in results.items()
     }
+
+
+def benchmark_cuda_graphs(model):
+    from statistics import median
+    from time import sleep
+
+    from continuous_batch import ContinuousBatcher
+
+    def make(mode, *, batch_size=8, token_budget=256, buckets=(1, 2, 4, 8)):
+        scheduler = ContinuousBatcher(
+            model, batch_size, 0, capacity=1024, token_budget=token_budget,
+            num_pages=512, page_size=16, prefix_cache=True,
+        )
+        setup_ms = 0
+        if mode != "paged":
+            start = perf_counter()
+            scheduler.enable_cuda_decode(buckets, replay=mode == "graph")
+            torch.cuda.synchronize()
+            setup_ms = (perf_counter() - start) * 1000
+        return scheduler, setup_ms
+
+    prompts_and_budgets = [
+        ([785, 6722, 315, 9625, 374], 6),
+        ([785, 6722, 315, 11506, 374], 5),
+        ([576, 5356, 596, 2457], 4),
+        ([785, 6722, 315, 9625, 374], 3),
+        ([785, 6722, 315, 11506, 374], 2),
+    ]
+    outputs = []
+    for mode in ("paged", "graph"):
+        scheduler, _ = make(mode, batch_size=5, token_budget=8, buckets=(1, 2, 4))
+        requests = [scheduler.submit(ids, budget) for ids, budget in prompts_and_budgets]
+        list(scheduler.stream())
+        outputs.append([r.output for r in requests])
+        if mode == "graph" and not (scheduler.decode_wrapper_steps and scheduler.mixed_steps):
+            raise RuntimeError("Correctness run did not exercise both replay and mixed fallback")
+    if outputs[0] != outputs[1]:
+        raise RuntimeError(f"Graph and paged eager token IDs differ: {outputs}")
+    print("GPU graph check: identical greedy outputs across replay, padding and mixed ticks", flush=True)
+    del scheduler
+
+    def run(scheduler, workload):
+        start_id = scheduler.next_id
+        before = scheduler.decode_wrapper_steps
+        mixed_before = scheduler.mixed_steps
+        sent = 0
+        ticks = 0
+        times = [[] for _ in workload]
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        start = perf_counter()
+        while sent < len(workload) or scheduler.active or scheduler.waiting:
+            now = perf_counter() - start
+            while sent < len(workload) and workload[sent][0] <= now:
+                _, prompt, budget = workload[sent]
+                scheduler.submit(prompt, budget)
+                sent += 1
+            if not scheduler.active and not scheduler.waiting:
+                sleep(max(0, workload[sent][0] - (perf_counter() - start)))
+                continue
+            events = scheduler.step()
+            timestamp = perf_counter() - start
+            for event in events:
+                times[event.request_id - start_id].append(timestamp)
+            ticks += 1
+        torch.cuda.synchronize()
+        if any(len(actual) != budget for actual, (_, _, budget) in zip(times, workload)):
+            raise RuntimeError("Unexpected generated token count")
+        gaps = [b - a for row in times for a, b in zip(row, row[1:])]
+        return {
+            "tps": sum(map(len, times)) / max(row[-1] for row in times),
+            "ttft": median(row[0] - request[0] for row, request in zip(times, workload)) * 1000,
+            "tpot": median((row[-1] - row[0]) / (len(row) - 1) for row in times) * 1000,
+            "itl_p99": torch.quantile(torch.tensor(gaps), 0.99).item() * 1000,
+            "eligible_pct": (scheduler.decode_wrapper_steps - before) / ticks * 100,
+            "mixed_pct": (scheduler.mixed_steps - mixed_before) / ticks * 100,
+            "peak_gib": torch.cuda.max_memory_allocated() / 1024**3,
+        }
+
+    prompts = create_input_ids(16 * 512, device="cpu").view(16, 512).tolist()
+    workloads = {
+        "decode_heavy": [(0, prompt[:256], 48) for prompt in prompts],
+        "staggered": [(0.2 * i, prompt[:128 + (i % 4) * 128], 24) for i, prompt in enumerate(prompts)],
+    }
+    results = {}
+    for mode in ("paged", "decode_eager", "graph"):
+        scheduler, setup_ms = make(mode)
+        results[mode] = {}
+        for workload_name, workload in workloads.items():
+            run(scheduler, workload)
+            trials = []
+            for trial in range(3):
+                row = run(scheduler, workload)
+                print(mode, workload_name, trial + 1, {k: round(v, 3) for k, v in row.items()}, flush=True)
+                trials.append(row)
+            results[mode][workload_name] = {
+                key: (max if key == "peak_gib" else mean)(r[key] for r in trials)
+                for key in trials[0]
+            }
+        results[mode]["setup_ms"] = setup_ms
+        del scheduler
+    return results

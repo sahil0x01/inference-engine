@@ -282,6 +282,18 @@ def run_prefix():
     return benchmark_prefix(model)
 
 
+@app.function(image=paged_image, gpu="L4", volumes={"/models": volume}, timeout=1200)
+def run_cuda_graphs():
+    import torch
+
+    from gpu_benchmark import benchmark_cuda_graphs
+    from model.qwen import Qwen3
+
+    model = Qwen3.load(MODEL_DIR, device="cuda", dtype=torch.bfloat16)
+    print(f"GPU: {torch.cuda.get_device_name(0)}, precision: {torch.bfloat16}")
+    return benchmark_cuda_graphs(model)
+
+
 @app.local_entrypoint()
 def main(action: str = "check"):
     if action == "check":
@@ -312,6 +324,10 @@ def main(action: str = "check"):
         for implementation, results in run_stage06_comparison.remote().items():
             for cap, row in results.items():
                 print(implementation, cap, {key: round(value, 3) for key, value in row.items()})
+
+    elif action == "graphs":
+        for mode, rows in run_cuda_graphs.remote().items():
+            print(mode, rows)
 
     elif action == "prefix":
         for mode, row in run_prefix.remote().items():

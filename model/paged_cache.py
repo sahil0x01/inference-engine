@@ -23,11 +23,12 @@ class PagedKVCache:
         self.free = deque(range(num_pages))
         self.tables = {}
         self.wrapper = None
+        self.workspace = None
         if weights.is_cuda:
             from flashinfer import BatchPrefillWithPagedKVCacheWrapper
 
-            workspace = torch.empty(64 * 1024**2, dtype=torch.uint8, device=weights.device)
-            self.wrapper = BatchPrefillWithPagedKVCacheWrapper(workspace, "NHD", backend="fa2")
+            self.workspace = torch.empty(64 * 1024**2, dtype=torch.uint8, device=weights.device)
+            self.wrapper = BatchPrefillWithPagedKVCacheWrapper(self.workspace, "NHD", backend="fa2")
 
     def pages_for(self, length):
         return (length + self.page_size - 1) // self.page_size
@@ -86,15 +87,18 @@ class PagedStep(RaggedStep):
                 for position in range(end)
             ], device=device)
 
-    def attend(self, layer, q, k, v):
+    def write(self, layer, k, v):
         keys, values = self.cache.keys[layer], self.cache.values[layer]
-        flat_keys, flat_values = keys.flatten(0, 1), values.flatten(0, 1)
-        flat_keys.index_copy_(0, self.write_indices, k)
-        flat_values.index_copy_(0, self.write_indices, v)
+        keys.flatten(0, 1).index_copy_(0, self.write_indices, k)
+        values.flatten(0, 1).index_copy_(0, self.write_indices, v)
+        return keys, values
+
+    def attend(self, layer, q, k, v):
+        keys, values = self.write(layer, k, v)
 
         if self.cache.wrapper is not None:
             return self.cache.wrapper.run(q, (keys, values))
         return self._cpu_attention(
-            q, flat_keys.index_select(0, self.read_indices),
-            flat_values.index_select(0, self.read_indices),
+            q, keys.flatten(0, 1).index_select(0, self.read_indices),
+            values.flatten(0, 1).index_select(0, self.read_indices),
         )

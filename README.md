@@ -28,6 +28,7 @@ modal run modal_runner.py --action ragged
 modal run modal_runner.py --action paged
 modal run modal_runner.py --action compare-stage06
 modal run modal_runner.py --action prefix
+modal run modal_runner.py --action graphs
 ```
 
 ## Benchmarks
@@ -136,3 +137,16 @@ Our engine and [the author's pinned Stage 06](https://github.com/GuyOnWifi/vllm-
 | Off | 0.00% | 139.06 | 915.50 | 2.073 |
 | Cold | 47.06% | 145.92 | 874.35 | 2.073 |
 | Warm | 94.12% | 184.46 | 562.26 | 2.071 |
+
+### Stage 08 · CUDA graphs on L4 BF16
+
+16 requests, eight slots, warm prefixes. Decode-heavy uses 48 outputs per request in a backlog. Staggered uses 24 outputs and 200 ms between arrivals. Mean of three trials. Graph setup took 741 ms after kernel compilation and is excluded from timing.
+
+| Workload | Decode path | Total tok/s | TPOT p50 (ms) | ITL p99 (ms) | Peak GiB |
+|---|---|---:|---:|---:|---:|
+| Decode-heavy | Paged eager | 179.22 | 44.65 | 48.39 | 2.066 |
+| Decode-heavy | Bucketed eager | 172.48 | 46.44 | 53.11 | 2.097 |
+| Decode-heavy | CUDA graph | 806.81 | 9.18 | 9.41 | 2.102 |
+| Staggered | Paged eager | 93.85 | 44.71 | 46.53 | 2.066 |
+| Staggered | Bucketed eager | 95.03 | 43.65 | 45.24 | 2.097 |
+| Staggered | CUDA graph | 118.76 | 9.54 | 44.62 | 2.100 |
