@@ -9,7 +9,7 @@ def test_in_flight_eos_keeps_pages_until_extra_step_retires():
     prompt = [785, 6722, 315, 9625, 374]
     eos = generate(torch.tensor([prompt]), 1).item()
     scheduler = OverlapBatcher(
-        model, 1, 0, eos, capacity=12, num_pages=5, page_size=2, prefix_cache=True
+        model, 1, 0, (eos + 1, eos), capacity=12, num_pages=5, page_size=2, prefix_cache=True
     )
     request = scheduler.submit(prompt, 4)
     assert scheduler.step() == []

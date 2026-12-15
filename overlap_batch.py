@@ -157,7 +157,7 @@ class OverlapBatcher(ContinuousBatcher):
                 continue
             self.prefill_offsets.pop(slot, None)
             request.output.append(token)
-            if token == self.eos_token_id:
+            if token in self.eos_token_ids:
                 request.finish_reason = "eos"
             elif len(request.output) == request.max_new_tokens:
                 request.finish_reason = "length"

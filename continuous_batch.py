@@ -32,7 +32,11 @@ class ContinuousBatcher:
         self.prefill_offsets = {}
         self.model = model
         self.pad_token_id = pad_token_id
-        self.eos_token_id = eos_token_id
+        self.eos_token_ids = (
+            frozenset() if eos_token_id is None
+            else frozenset((eos_token_id,)) if isinstance(eos_token_id, int)
+            else frozenset(eos_token_id)
+        )
         if self.paged:
             cache_type = PrefixKVCache if prefix_cache else PagedKVCache
             self.cache = cache_type(model, capacity, page_size, num_pages)
@@ -148,7 +152,7 @@ class ContinuousBatcher:
                     continue
                 del self.prefill_offsets[slot]
             request.output.append(token)
-            if token == self.eos_token_id:
+            if token in self.eos_token_ids:
                 request.finish_reason = "eos"
             elif len(request.output) == request.max_new_tokens:
                 request.finish_reason = "length"

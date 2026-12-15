@@ -14,7 +14,7 @@ image = (
     .add_local_python_source("model", "generation", "gpu_benchmark", "static_batch", "continuous_batch")
 )
 
-paged_image = (
+paged_base_image = (
     modal.Image.from_registry("nvidia/cuda:13.2.0-devel-ubuntu22.04", add_python="3.11")
     .apt_install("build-essential")
     .pip_install(
@@ -22,9 +22,10 @@ paged_image = (
         "safetensors", "numpy", "flashinfer-python==0.7.7", "ninja",
     )
     .env({"FLASHINFER_CUDA_ARCH_LIST": "8.9", "MAX_JOBS": "4"})
-    .add_local_python_source(
-        "model", "generation", "gpu_benchmark", "static_batch", "continuous_batch", "overlap_batch"
-    )
+)
+
+paged_image = paged_base_image.add_local_python_source(
+    "model", "generation", "gpu_benchmark", "static_batch", "continuous_batch", "overlap_batch"
 )
 
 volume = modal.Volume.from_name(
@@ -260,18 +261,6 @@ def run_paged():
     return benchmark_continuous(model, token_budget=256, compare_paged=True)
 
 
-@app.function(
-    image=paged_image.add_local_python_source("stage06_benchmark"),
-    gpu="L4",
-    volumes={"/models": volume},
-    timeout=1800,
-)
-def run_stage06_comparison():
-    from stage06_benchmark import compare_stage06
-
-    return compare_stage06(MODEL_DIR)
-
-
 @app.function(image=paged_image, gpu="L4", volumes={"/models": volume}, timeout=1200)
 def run_prefix():
     import torch
@@ -348,11 +337,6 @@ def main(action: str = "check"):
                 f"{ratio:8.2f}x {off['tpot_ms']:7.2f}/{on['tpot_ms']:.2f} "
                 f"{off['peak_gib']:9.3f}/{on['peak_gib']:.3f}"
             )
-
-    elif action == "compare-stage06":
-        for implementation, results in run_stage06_comparison.remote().items():
-            for cap, row in results.items():
-                print(implementation, cap, {key: round(value, 3) for key, value in row.items()})
 
     elif action == "compile":
         for key, value in run_compile.remote().items():

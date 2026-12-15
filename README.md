@@ -1,6 +1,6 @@
 # Qwen3 inference engine
 
-PyTorch implementation of Qwen3-0.6B following [Eason Huang’s article](https://easonhuang.dev/blog/llm_inference_engine).
+PyTorch inference engine for Qwen3-0.6B.
 
 ## Run
 
@@ -26,7 +26,6 @@ modal run modal_runner.py --action continuous
 modal run modal_runner.py --action chunked
 modal run modal_runner.py --action ragged
 modal run modal_runner.py --action paged
-modal run modal_runner.py --action compare-stage06
 modal run modal_runner.py --action prefix
 modal run modal_runner.py --action graphs
 modal run modal_runner.py --action overlap
@@ -39,7 +38,6 @@ Greedy decoding. KV caching is opt-in via `--cache` for either CPU demo. Batch s
 
 | 5 input → 30 output | Device | TTFT | TPOT | E2E | Tokens/s |
 |---|---|---:|---:|---:|---:|
-| v0.1 Transformers | M2 CPU FP32 | 156.41 | 155.04 | 4652.43 | 6.45 |
 | v0.2 Custom Qwen3 | M2 CPU FP32 | 137.49 | 140.08 | 4199.92 | 7.15 |
 | Stage 00 Custom Qwen3 | L4 BF16 | 37.62 | 37.37 | 1121.33 | 26.75 |
 
@@ -118,18 +116,6 @@ Same Stage 05 workload and 256-token budget. Three runs after one warmup. FlashI
 
 The paged runs had zero preemptions. Peak allocation includes the attention workspace.
 
-### Stage 06 · Matched offline sweep on one L4
-
-Our engine and [the author's pinned Stage 06](https://github.com/GuyOnWifi/vllm-ladder/tree/c6ec1e93ea984cc39d7e8feae30d9f64b78b0060) ran sequentially on the same L4. Both used BF16, a 3.5 GiB KV pool, a 512-token step budget, and 48 seeded prompts queued at time zero. Prompts averaged 513 tokens. Each generated 64 tokens with EOS disabled. Throughput is the mean of two trials. Peak allocation includes engine workspace.
-
-| Concurrency cap | Ours tok/s | Upstream tok/s | Steps each | Ours peak GiB | Upstream peak GiB |
-|---:|---:|---:|---:|---:|---:|
-| 4 | 91.10 | 95.04 | 780 | 4.698 | 4.768 |
-| 8 | 175.53 | 184.02 | 398 | 4.698 | 4.768 |
-| 16 | 330.34 | 339.85 | 212 | 4.698 | 4.768 |
-| 32 | 471.74 | 486.26 | 146 | 4.699 | 4.768 |
-| 48 | 593.61 | 623.04 | 114 | 4.703 | 4.768 |
-
 ### Stage 07 · Prefix caching on L4 BF16
 
 16 queued requests, eight slots, 768 shared prompt tokens plus 48 unique tokens, and 24 output tokens per request. Same KV pool and 512-token step budget in every mode. Mean of three trials. Warm priming is outside the timer.
@@ -187,3 +173,23 @@ All runs use overlap scheduling, prefix caching, and CUDA graphs. Two measured t
 | Eager | 115.75 | 47.17 | 7.69 | 21.72 |
 | Compile, budget 512 | 117.57 | 32.84 | 6.20 | 6.57 |
 | Compile, expanded | 117.57 | 32.62 | 6.20 | 6.61 |
+
+### Same-GPU comparison
+
+```bash
+modal run final_benchmark_modal.py --output final-l4-results.json
+```
+
+The runner uses one L4 and runs this engine, vLLM 0.34.0, and SGLang 0.5.23 sequentially. Each uses the same BF16 checkpoint, greedy decoding, and the EOS IDs from Qwen3’s generation config. The benchmark sends token IDs through each engine’s native API.
+
+Each timed case has 100 requests. The random-prompt workload runs as a backlog and with Poisson arrivals at 1, 1.8, 2, 4, 8, and 16 requests/s. The shared-prefix case uses 384 common tokens and runs at 8 requests/s. Our engine uses 4,096 KV pages of 16 tokens. vLLM and SGLang use their own KV capacity defaults. The JSON report includes output token counts, throughput, and p50/p90/p99 for TTFT, TPOT, ITL, and end-to-end latency.
+
+All 24 cases shown here completed in the same L4 session. Each case has one timed trial after warmup. Latencies are in milliseconds.
+
+| Engine | Backlog tok/s | TTFT p50 at 1.8 req/s | TPOT p99 at 16 req/s | Shared-prefix ITL p99 at 8 req/s |
+|---|---:|---:|---:|---:|
+| Ours | 1742.13 | 32.59 | 16.03 | 29.75 |
+| vLLM 0.34.0 | 1722.48 | 45.08 | 34.64 | 24.88 |
+| SGLang 0.5.23 | 1582.63 | 24.80 | 24.55 | 24.14 |
+
+Our backlog throughput was 1.1% above vLLM in this trial. Our p99 time per output token at 16 requests/s was 16.03 ms, the lowest of the three. SGLang led on median time to first token at 1.8 requests/s and on p99 inter-token latency in the shared-prefix case. [Full results](final-l4-results.json)
