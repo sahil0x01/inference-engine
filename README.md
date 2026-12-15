@@ -186,6 +186,8 @@ Each timed case has 100 requests. The random-prompt workload runs as a backlog a
 
 All 24 cases shown here completed in the same L4 session. Each case has one timed trial after warmup. Latencies are in milliseconds.
 
+The completed benchmark run on December 15, 2026 incurred **$0.97 USD** in metered Modal usage before credits. The total includes the smoke tests and warmup, with $0.521 for the L4, $0.266 for CPU, $0.180 for memory, and less than $0.001 for network egress. [Modal run](https://modal.com/apps/sahil0x01/main/ap-EzoY2afSXCqVEwU5fF8IBU)
+
 | Engine | Backlog tok/s | TTFT p50 at 1.8 req/s | TPOT p99 at 16 req/s | Shared-prefix ITL p99 at 8 req/s |
 |---|---:|---:|---:|---:|
 | Ours | 1742.13 | 32.59 | 16.03 | 29.75 |
